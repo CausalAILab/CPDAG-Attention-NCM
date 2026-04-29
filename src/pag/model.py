@@ -1,0 +1,799 @@
+import contextlib
+import math
+
+import torch as T
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .graphs import get_graph_config
+
+
+class SimpleMLP(nn.Module):
+    def __init__(self, input_dim, output_dim, hidden_dim, num_layers=2, activation=nn.GELU):
+        super().__init__()
+        if num_layers < 1:
+            raise ValueError("num_layers must be at least 1.")
+
+        layers = []
+        in_dim = input_dim
+        for _ in range(num_layers - 1):
+            layers.append(nn.Linear(in_dim, hidden_dim))
+            layers.append(activation())
+            in_dim = hidden_dim
+        layers.append(nn.Linear(in_dim, output_dim))
+        self.net = nn.Sequential(*layers)
+
+        self.net.apply(self._init_weights)
+
+    @staticmethod
+    def _init_weights(module):
+        if isinstance(module, nn.Linear):
+            nn.init.xavier_uniform_(module.weight)
+            nn.init.zeros_(module.bias)
+
+    def forward(self, x):
+        return self.net(x)
+
+
+class LearnableDAGAttentionMask(nn.Module):
+    """Graph-agnostic learnable adjacency mask.
+
+    The structural prior of which directed edges are allowed is loaded from
+    ``src.pag.graphs.GRAPH_CONFIGS``. Edge logits are sized to the number of
+    allowed edges in that graph, and the hard attention mask plus the soft
+    gate matrix are derived from the graph's allowed-edge layout.
+
+    See ``src/pag/graphs.py`` for how to add new graphs without touching this
+    file.
+    """
+
+    def __init__(
+        self,
+        seq_len,
+        graph="chain",
+        mask_structure="learnable",
+        dag_constraint="dagma",
+        dagma_s=2.0,
+        hard_mask_value=1e4,
+        init_edge_logit=0,
+        init_edge_logit_std=1.0,
+        adjacency_normalization="none",
+        gate_floor=0.05,
+        dag_constraint_normalize=False,
+    ):
+        super().__init__()
+        self.graph_config = get_graph_config(graph)
+        n = self.graph_config.num_variables
+        if seq_len != 2 * n:
+            raise ValueError(
+                "seq_len={} does not match graph '{}' which expects 2*N={}.".format(
+                    seq_len, graph, 2 * n))
+        if mask_structure not in {"learnable", "fixed", "fixed-chain"}:
+            raise ValueError("mask_structure must be 'learnable' or 'fixed'.")
+        if adjacency_normalization not in {"none", "sum"}:
+            raise ValueError("adjacency_normalization must be 'none' or 'sum'.")
+        if dag_constraint not in {"dagma", "notears"}:
+            raise ValueError("dag_constraint must be 'dagma' or 'notears'.")
+        if dag_constraint == "dagma" and dagma_s <= 0:
+            raise ValueError("dagma_s must be positive.")
+        if gate_floor < 0 or gate_floor >= 1:
+            raise ValueError("gate_floor must lie in [0, 1).")
+        # 'fixed-chain' is the legacy alias for 'fixed'; both pin the
+        # adjacency to graph_config.fixed_dag_edges.
+        if mask_structure == "fixed-chain":
+            mask_structure = "fixed"
+
+        self.graph = graph
+        self.mask_structure = mask_structure
+        self.seq_len = seq_len
+        self.num_variables = n
+        self.num_edges = self.graph_config.num_allowed_edges
+        self.dag_constraint = dag_constraint
+        self.dagma_s = dagma_s
+        self.hard_mask_value = hard_mask_value
+        self.adjacency_normalization = adjacency_normalization
+        self.gate_floor = gate_floor
+        # When True, normalize the acyclicity penalty by ||W o W||_1 + eps so
+        # that uniformly shrinking every edge does NOT trivially reduce the
+        # penalty. Makes the penalty depend on the *shape* (which edges are
+        # present) rather than the *scale* of W. See dag_penalty().
+        self.dag_constraint_normalize = bool(dag_constraint_normalize)
+
+        # Edge layout: ((edge_idx, src_idx, dst_idx), ...). Frozen after
+        # construction; accessed by sample_hard_adjacency, project to order,
+        # and the pipeline's MAP decode.
+        self._edge_positions = self.graph_config.edge_position_tuples()
+
+        allow = self.graph_config.attention_allow_mask()
+        self.register_buffer('allow_mask', allow)
+        hard_mask = T.full((seq_len, seq_len), -hard_mask_value)
+        hard_mask = T.where(allow, T.zeros_like(hard_mask), hard_mask)
+        self.register_buffer('hard_mask', hard_mask)
+
+        # Source -> target adjacency over observed variables. Storage uses
+        # the convention adjacency[src, dst] = edge weight from src to dst.
+        if self.mask_structure == "fixed":
+            self.register_buffer(
+                'fixed_adjacency', self.graph_config.fixed_adjacency_tensor())
+            self.register_parameter('edge_logits', None)
+            self.register_parameter('order_logits', None)
+        else:
+            edge_logits = T.full((self.num_edges,), float(init_edge_logit), dtype=T.float32)
+            if init_edge_logit_std > 0:
+                edge_logits = edge_logits + init_edge_logit_std * T.randn(self.num_edges)
+            self.edge_logits = nn.Parameter(edge_logits)
+            # --- order_logits for Plackett-Luce topological-order sampling.
+            # One score per observed variable. Higher score => earlier in
+            # the sampled topological order. Initialized to small random
+            # values so the initial distribution over the N! orders is
+            # near-uniform but not symmetric.
+            self.order_logits = nn.Parameter(init_edge_logit_std * T.randn(n))
+        self.register_buffer('frozen_adjacency', T.zeros(n, n))
+        self.register_buffer('has_frozen_adjacency', T.tensor(False, dtype=T.bool))
+        # Override adjacency for REINFORCE-based sampling. When non-None,
+        # the attention gate matrix is built from this NxN binary tensor
+        # instead of edge_logits. Always a detached sample, so no gradient
+        # flows through it to edge_logits / order_logits (those receive
+        # gradient only via log_prob_W in the REINFORCE surrogate).
+        self._override_adjacency = None
+
+    # Backwards-compat: keep the legacy attribute used by external tests
+    # to inspect the edge layout.
+    @property
+    def _EDGE_POSITIONS(self):
+        return self._edge_positions
+
+    def _uses_hard_observed_adjacency(self):
+        if self.mask_structure == "fixed":
+            return True
+        if bool(self.has_frozen_adjacency.item()):
+            return True
+        if self._override_adjacency is not None:
+            return True
+        return False
+
+    def get_raw_observed_adjacency(self):
+        if self._override_adjacency is not None:
+            return self._override_adjacency
+        if self.mask_structure == "fixed":
+            return self.fixed_adjacency
+        if bool(self.has_frozen_adjacency.item()):
+            return self.frozen_adjacency
+        weights = T.sigmoid(self.edge_logits)
+        adjacency = weights.new_zeros(self.num_variables, self.num_variables)
+        for k, src, dst in self._edge_positions:
+            adjacency[src, dst] = weights[k]
+        return adjacency
+
+    @contextlib.contextmanager
+    def with_override_adjacency(self, adjacency):
+        """Temporarily replace the observed adjacency with a fixed NxN tensor.
+
+        Used by the REINFORCE path: sample a hard DAG, forward the model
+        under it (so theta's NLL/Q gradients are w.r.t. the sampled
+        structure), then restore the learned adjacency. ``adjacency`` must
+        be detached from the mask_module's parameters -- gradient to
+        edge_logits / order_logits comes only through log_prob_W in the
+        REINFORCE surrogate.
+        """
+        n = self.num_variables
+        if adjacency.shape != (n, n):
+            raise ValueError("override adjacency must be shape ({}, {}), got {}".format(
+                n, n, tuple(adjacency.shape)))
+        prev = self._override_adjacency
+        self._override_adjacency = adjacency
+        try:
+            yield
+        finally:
+            self._override_adjacency = prev
+
+    # --- REINFORCE sampler ---------------------------------------------------
+    # Topological-order-first sampling to guarantee acyclicity:
+    #   1. Sample a permutation pi of the observed variables via Plackett-Luce
+    #      from order_logits.
+    #   2. For every allowed edge (src, dst) with rank[src] < rank[dst],
+    #      sample its presence as Bernoulli(sigmoid(edge_logits[k])).
+    #   3. log_prob_W = log P(permutation) + sum log P(each sampled edge).
+    #
+    # The set of order-allowed edges is graph-dependent: for the chain (4
+    # allowed edges) at most two Bernoullis fire per sample; for the backdoor
+    # graph (6 allowed edges) all three "forward" edges among the 3 vars fire.
+    def _sample_topological_order(self):
+        """Plackett-Luce sample of a permutation over the N observed variables."""
+        scores = self.order_logits  # shape (N,)
+        n = scores.shape[0]
+        log_prob = scores.new_zeros(())
+        mask = T.zeros(n, dtype=T.bool, device=scores.device)
+        perm = []
+        for _ in range(n):
+            logits = scores.masked_fill(mask, float('-inf'))
+            dist = T.distributions.Categorical(logits=logits)
+            choice = dist.sample()
+            log_prob = log_prob + dist.log_prob(choice)
+            perm.append(int(choice.item()))
+            mask = mask.clone()
+            mask[int(choice.item())] = True
+        return perm, log_prob
+
+    def sample_hard_adjacency(self):
+        """Sample a hard DAG from the learned distribution.
+
+        Returns:
+            (W_hard, log_prob_W, perm)
+              W_hard: (N, N) binary tensor. Always acyclic by construction.
+              log_prob_W: scalar with gradient to order_logits (via permutation
+                          sampling) and to edge_logits (via Bernoulli edge
+                          sampling). REINFORCE multiplies the advantage
+                          against this term.
+              perm: length-N list of ints, the sampled topological order.
+
+        Behavior under override / frozen / fixed-graph:
+            If ``_override_adjacency`` is set or the adjacency is frozen /
+            fixed, returns that deterministic adjacency with log_prob_W = 0
+            (no grad flows to any sampling parameter). This makes the
+            REINFORCE path a no-op post-freeze.
+        """
+        if self._uses_hard_observed_adjacency():
+            adj = self.get_raw_observed_adjacency()
+            log_prob = adj.new_zeros(())
+            return adj.detach(), log_prob, list(range(self.num_variables))
+
+        perm, log_prob_perm = self._sample_topological_order()
+        rank = [0] * self.num_variables
+        for pos, node in enumerate(perm):
+            rank[node] = pos
+
+        edge_probs = T.sigmoid(self.edge_logits)
+        W_hard = edge_probs.new_zeros(self.num_variables, self.num_variables)
+        log_prob_edges = edge_probs.new_zeros(())
+
+        for edge_idx, src, dst in self._edge_positions:
+            if rank[src] < rank[dst]:
+                p = edge_probs[edge_idx]
+                sample = T.bernoulli(p)
+                W_hard = W_hard.clone()
+                W_hard[src, dst] = sample
+                log_p = T.log(p.clamp_min(1e-12))
+                log_one_minus = T.log((1.0 - p).clamp_min(1e-12))
+                log_prob_edges = log_prob_edges + sample * log_p + (1.0 - sample) * log_one_minus
+
+        log_prob_W = log_prob_perm + log_prob_edges
+        return W_hard.detach(), log_prob_W, perm
+
+    def project_adjacency_to_order(self, adjacency, order):
+        """Zero out every adjacency entry whose source is *after* its target."""
+        if len(order) != self.num_variables:
+            raise ValueError("order must contain exactly {} variables.".format(self.num_variables))
+        ranks = {node: idx for idx, node in enumerate(order)}
+        projected = adjacency.new_zeros(adjacency.shape)
+        for _, src, dst in self._edge_positions:
+            if ranks[src] < ranks[dst]:
+                projected[src, dst] = adjacency[src, dst]
+        return projected
+
+    def freeze_to_order(self, order):
+        if self.mask_structure != "learnable":
+            return
+        raw_adjacency = self.get_raw_observed_adjacency().detach()
+        projected = self.project_adjacency_to_order(raw_adjacency, order)
+        self.frozen_adjacency.copy_(projected.to(
+            device=self.frozen_adjacency.device, dtype=self.frozen_adjacency.dtype))
+        self.has_frozen_adjacency.fill_(True)
+
+    def freeze_to_hard_adjacency(self, W_hard):
+        """Freeze directly to a pre-computed hard adjacency.
+
+        Unlike ``freeze_to_order`` (which projects the soft edge values into
+        the allowed direction), this commits to an exact binary DAG with no
+        thresholding afterward. Used by the REINFORCE MAP-decode freeze
+        path: ``W_hard`` is already argmax-decoded so we just copy it in.
+        """
+        if self.mask_structure != "learnable":
+            return
+        n = self.num_variables
+        if W_hard.shape != (n, n):
+            raise ValueError("W_hard must be ({0}, {0}), got {1}".format(
+                n, tuple(W_hard.shape)))
+        W = W_hard.to(device=self.frozen_adjacency.device, dtype=self.frozen_adjacency.dtype)
+        self.frozen_adjacency.copy_(W)
+        self.has_frozen_adjacency.fill_(True)
+
+    def get_observed_adjacency(self):
+        adjacency = self.get_raw_observed_adjacency()
+        # Skip normalization when the adjacency is hard (override / frozen
+        # / fixed): those cases already represent a final binary DAG and
+        # sum-normalization would wrongly rescale it.
+        if self.adjacency_normalization == "sum" and not self._uses_hard_observed_adjacency():
+            adjacency = adjacency / adjacency.sum().clamp_min(1e-12)
+        return adjacency
+
+    def expanded_gate_matrix(self):
+        adjacency = self.get_observed_adjacency()
+        gate_edges = adjacency
+        if not self._uses_hard_observed_adjacency():
+            gate_edges = self.gate_floor + (1.0 - self.gate_floor) * adjacency
+
+        gates = adjacency.new_zeros(self.seq_len, self.seq_len)
+        gates.fill_diagonal_(1.0)
+        # gates[i, j] is the soft factor on token i attending to token j.
+        # For each allowed edge (src, dst), gate the (u_dst -> observed_src)
+        # cell by the adjacency weight from src to dst.
+        for row, col, _, src, dst in self.graph_config.attention_gate_layout():
+            gates[row, col] = gate_edges[src, dst]
+        return gates
+
+    def expanded_mask_weights(self):
+        return self.expanded_gate_matrix()
+
+    def apply_hard_mask(self, logits):
+        hard_mask = self.hard_mask.to(device=logits.device, dtype=logits.dtype)
+        return logits + hard_mask.unsqueeze(0).unsqueeze(0)
+
+    def apply_log_gate_mask(self, logits):
+        gates = self.expanded_gate_matrix().to(device=logits.device, dtype=logits.dtype)
+        log_gates = T.where(gates > 0, T.log(gates), T.full_like(gates, -self.hard_mask_value))
+        return logits + log_gates.unsqueeze(0).unsqueeze(0)
+
+    def observed_dependency_scores(self, num_variables):
+        if num_variables * 2 != self.seq_len:
+            raise ValueError("num_variables does not match the configured sequence length.")
+        # Return target <- source scores for sampling order heuristics.
+        return self.get_observed_adjacency().transpose(0, 1)
+
+    def dag_penalty(self):
+        if self._uses_hard_observed_adjacency():
+            return T.zeros((), device=self.hard_mask.device, dtype=T.float32)
+        adjacency = self.get_observed_adjacency()
+        gram = adjacency * adjacency
+        d = gram.shape[0]
+        if self.dag_constraint == "notears":
+            penalty = T.trace(T.matrix_exp(gram)) - d
+        else:
+            system = self.dagma_s * T.eye(d, device=gram.device, dtype=gram.dtype) - gram
+            sign, logabsdet = T.linalg.slogdet(system)
+            if T.any(sign <= 0) or not T.isfinite(logabsdet):
+                raise ValueError("DAG penalty is undefined because sI - W o W left the positive-logdet domain.")
+            penalty = -logabsdet + d * math.log(self.dagma_s)
+        if self.dag_constraint_normalize:
+            # See the longer comment in the prior implementation: dividing
+            # by (sum(W o W))^2 + eps gives an approximately scale-invariant
+            # penalty that depends on the shape of W rather than its scale.
+            eps = 1e-8
+            scale = gram.sum().pow(2) + eps
+            penalty = penalty / scale
+        return penalty
+
+    def l1_penalty(self):
+        if self._uses_hard_observed_adjacency():
+            return T.zeros((), device=self.hard_mask.device, dtype=T.float32)
+        return self.get_raw_observed_adjacency().abs().sum()
+
+    def collider_penalty(self):
+        """Penalize forbidden colliders and reward required colliders.
+
+        Two contributions, both summed into a single scalar:
+          * Forbidden colliders (``collider_patterns``): per triple
+            ``(p1, mid, p2)``, add ``adj[p1, mid] * adj[p2, mid]`` -- pushes
+            BOTH edges toward zero.
+          * Required colliders (``required_collider_patterns``): per triple,
+            add ``(1 - adj[p1, mid] * adj[p2, mid])`` -- pushes BOTH edges
+            toward one (the collider must appear).
+
+        Graphs that declare neither kind of pattern (e.g. backdoor) get an
+        identically-zero penalty.
+        """
+        if self._uses_hard_observed_adjacency():
+            return T.zeros((), device=self.hard_mask.device, dtype=T.float32)
+        forbidden = self.graph_config.collider_index_patterns()
+        required = self.graph_config.required_collider_index_patterns()
+        if not forbidden and not required:
+            return T.zeros((), device=self.hard_mask.device, dtype=T.float32)
+        adjacency = self.get_observed_adjacency()
+        total = adjacency.new_zeros(())
+        for src1, mid, src2 in forbidden:
+            total = total + adjacency[src1, mid] * adjacency[src2, mid]
+        for src1, mid, src2 in required:
+            total = total + (1.0 - adjacency[src1, mid] * adjacency[src2, mid])
+        return total
+
+
+# Backwards-compat alias: code that imports the chain-specific class name
+# keeps working. New code should use ``LearnableDAGAttentionMask``.
+LearnableDAGChainAttentionMask = LearnableDAGAttentionMask
+
+
+class MaskedAttentionBlock(nn.Module):
+    def __init__(self, embed_dim, num_heads, ffn_hidden_dim, dropout=0.0, residual=True):
+        super().__init__()
+        if embed_dim % num_heads != 0:
+            raise ValueError("embed_dim must be divisible by num_heads.")
+
+        self.embed_dim = embed_dim
+        self.num_heads = num_heads
+        self.head_dim = embed_dim // num_heads
+
+        self.q_proj = nn.Linear(embed_dim, embed_dim)
+        self.k_proj = nn.Linear(embed_dim, embed_dim)
+        self.v_proj = nn.Linear(embed_dim, embed_dim)
+        self.out_proj = nn.Linear(embed_dim, embed_dim)
+
+        self.residual = residual
+
+        self.norm1 = nn.LayerNorm(embed_dim)
+        self.norm2 = nn.LayerNorm(embed_dim)
+        self.dropout = nn.Dropout(dropout)
+        self.ffn = nn.Sequential(
+            nn.Linear(embed_dim, ffn_hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(ffn_hidden_dim, embed_dim),
+        )
+
+    def _reshape_heads(self, x):
+        batch_size, seq_len, _ = x.shape
+        x = x.view(batch_size, seq_len, self.num_heads, self.head_dim)
+        return x.permute(0, 2, 1, 3)
+
+    def _merge_heads(self, x):
+        batch_size, num_heads, seq_len, head_dim = x.shape
+        x = x.permute(0, 2, 1, 3).contiguous()
+        return x.view(batch_size, seq_len, num_heads * head_dim)
+
+    def forward(self, x, mask_module):
+        residual = x
+        x_norm = self.norm1(x)
+
+        q = self._reshape_heads(self.q_proj(x_norm))
+        k = self._reshape_heads(self.k_proj(x_norm))
+        v = self._reshape_heads(self.v_proj(x_norm))
+
+        attn_logits = T.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        attn_logits = mask_module.apply_hard_mask(attn_logits)
+        attn_logits = mask_module.apply_log_gate_mask(attn_logits)
+        attn_weights = T.softmax(attn_logits, dim=-1)
+        attn_weights = self.dropout(attn_weights)
+
+        attn_out = T.matmul(attn_weights, v)
+        attn_out = self._merge_heads(attn_out)
+        attn_out = self.dropout(self.out_proj(attn_out))
+        if self.residual:
+            x = residual + attn_out
+        else:
+            x = attn_out
+
+        ffn_out = self.dropout(self.ffn(self.norm2(x)))
+        if self.residual:
+            x = x + ffn_out
+        else:
+            x = ffn_out
+        return x
+
+
+class PAGModel(nn.Module):
+    def __init__(
+        self,
+        num_variables,
+        latent_dim=8,
+        embed_dim=64,
+        num_heads=4,
+        num_layers=1,
+        ffn_hidden_dim=128,
+        latent_mlp_hidden_dim=128,
+        latent_mlp_layers=2,
+        head_hidden_dim=64,
+        graph="chain",
+        mask_structure="learnable",
+        dag_constraint="dagma",
+        dagma_s=2.0,
+        init_edge_logit=0,
+        mask_init_std=1.0,
+        adjacency_normalization="none",
+        gate_floor=0.05,
+        dropout=0.0,
+        latent_prior="normal",
+        residual=True,
+        dag_constraint_normalize=False,
+    ):
+        super().__init__()
+        self.graph_config = get_graph_config(graph)
+        if num_variables <= 0:
+            raise ValueError("num_variables must be positive.")
+        if num_variables != self.graph_config.num_variables:
+            raise ValueError(
+                "graph '{}' expects {} variables, got num_variables={}.".format(
+                    graph, self.graph_config.num_variables, num_variables))
+
+        self.num_variables = num_variables
+        self.latent_dim = latent_dim
+        self.embed_dim = embed_dim
+        self.latent_prior = latent_prior
+        self.graph = graph
+        self.mask_structure = mask_structure
+        self.dag_constraint = dag_constraint
+        self.dagma_s = dagma_s
+        self.init_edge_logit = init_edge_logit
+        self.adjacency_normalization = adjacency_normalization
+        self.gate_floor = gate_floor
+        self.dag_constraint_normalize = bool(dag_constraint_normalize)
+
+        self.variable_embedding = nn.Embedding(num_variables, embed_dim)
+        self.token_type_embedding = nn.Embedding(2, embed_dim)
+        self.value_embeddings = nn.ModuleList([nn.Embedding(2, embed_dim) for _ in range(num_variables)])
+        self.latent_embedders = nn.ModuleList([
+            SimpleMLP(latent_dim, embed_dim, latent_mlp_hidden_dim, num_layers=latent_mlp_layers)
+            for _ in range(num_variables)
+        ])
+
+        self.mask_module = LearnableDAGAttentionMask(
+            seq_len=2 * num_variables,
+            graph=graph,
+            mask_structure=mask_structure,
+            dag_constraint=dag_constraint,
+            dagma_s=dagma_s,
+            init_edge_logit=init_edge_logit,
+            init_edge_logit_std=mask_init_std,
+            adjacency_normalization=adjacency_normalization,
+            gate_floor=gate_floor,
+            dag_constraint_normalize=dag_constraint_normalize,
+        )
+
+        self.blocks = nn.ModuleList([
+            MaskedAttentionBlock(
+                embed_dim=embed_dim,
+                num_heads=num_heads,
+                ffn_hidden_dim=ffn_hidden_dim,
+                dropout=dropout,
+                residual=residual,
+            )
+            for _ in range(num_layers)
+        ])
+
+        self.output_heads = nn.ModuleList([
+            nn.Sequential(
+                nn.LayerNorm(embed_dim),
+                nn.Linear(embed_dim, head_hidden_dim),
+                nn.GELU(),
+                nn.Linear(head_hidden_dim, 1),
+            )
+            for _ in range(num_variables)
+        ])
+
+    @staticmethod
+    def _sample_from_logits(logits):
+        probs = T.sigmoid(logits)
+        return T.bernoulli(probs).float()
+
+    def sample_latents(self, batch_size, mc_samples, device):
+        shape = (batch_size, mc_samples, self.num_variables, self.latent_dim)
+        if self.latent_prior == "normal":
+            return T.randn(shape, device=device)
+        if self.latent_prior == "uniform":
+            return T.rand(shape, device=device)
+        raise ValueError("Unsupported latent_prior '{}'.".format(self.latent_prior))
+
+    def _embed_latents(self, latents):
+        latent_tokens = []
+        for idx, embedder in enumerate(self.latent_embedders):
+            cur_latent = latents[:, :, idx, :]
+            cur_embed = embedder(cur_latent)
+            latent_tokens.append(cur_embed.unsqueeze(2))
+        return T.cat(latent_tokens, dim=2)
+
+    def _embed_values(self, values, mc_samples):
+        value_tokens = []
+        for idx, embedding in enumerate(self.value_embeddings):
+            cur_value = values[:, idx].long()
+            cur_embed = embedding(cur_value).unsqueeze(1).expand(-1, mc_samples, -1)
+            value_tokens.append(cur_embed.unsqueeze(2))
+        return T.cat(value_tokens, dim=2)
+
+    def _add_token_metadata(self, tokens):
+        device = tokens.device
+        variable_ids = T.arange(self.num_variables, device=device)
+        variable_embed = self.variable_embedding(variable_ids).unsqueeze(0).unsqueeze(0)
+        variable_embed = variable_embed.expand(tokens.shape[0], tokens.shape[1], -1, -1)
+
+        token_type_ids = T.tensor([0] * self.num_variables + [1] * self.num_variables, device=device)
+        token_type_embed = self.token_type_embedding(token_type_ids).unsqueeze(0).unsqueeze(0)
+        token_type_embed = token_type_embed.expand(tokens.shape[0], tokens.shape[1], -1, -1)
+
+        variable_embed = T.cat([variable_embed, variable_embed], dim=2)
+        return tokens + variable_embed + token_type_embed
+
+    def _compute_logits_from_u_tokens(self, u_tokens):
+        logits = []
+        for idx, head in enumerate(self.output_heads):
+            cur_logits = head(u_tokens[:, :, idx, :]).squeeze(-1)
+            logits.append(cur_logits.unsqueeze(-1))
+        return T.cat(logits, dim=-1)
+
+    def forward(self, values, latents):
+        batch_size, mc_samples, _, _ = latents.shape
+
+        latent_tokens = self._embed_latents(latents)
+        value_tokens = self._embed_values(values, mc_samples)
+        tokens = T.cat([latent_tokens, value_tokens], dim=2)
+        tokens = self._add_token_metadata(tokens)
+
+        tokens = tokens.view(batch_size * mc_samples, 2 * self.num_variables, self.embed_dim)
+        for block in self.blocks:
+            tokens = block(tokens, self.mask_module)
+        tokens = tokens.view(batch_size, mc_samples, 2 * self.num_variables, self.embed_dim)
+
+        u_tokens = tokens[:, :, :self.num_variables, :]
+        logits = self._compute_logits_from_u_tokens(u_tokens)
+        return logits
+
+    def conditional_log_prob(self, values, latents):
+        logits = self.forward(values, latents)
+        expanded_values = values.unsqueeze(1).expand(-1, latents.shape[1], -1)
+        log_prob = -F.binary_cross_entropy_with_logits(logits, expanded_values, reduction='none')
+        return log_prob.sum(dim=-1)
+
+    def marginal_log_prob(self, values, mc_samples, latents=None):
+        if latents is None:
+            latents = self.sample_latents(values.shape[0], mc_samples, values.device)
+        cond_log_prob = self.conditional_log_prob(values, latents)
+        return T.logsumexp(cond_log_prob, dim=1) - math.log(cond_log_prob.shape[1])
+
+    @T.no_grad()
+    def normalized_state_distribution(self, mc_samples, device):
+        """Enumerate all 2^d binary assignments and return normalized probabilities."""
+        d = self.num_variables
+        bit_values = T.tensor([0.0, 1.0], device=device)
+        assignments = T.cartesian_prod(*([bit_values] * d)).reshape(-1, d)
+        log_probs = self.marginal_log_prob(assignments, mc_samples)
+        total_mass = T.exp(log_probs).sum()
+        probs = T.exp(log_probs) / total_mass
+        return assignments, probs, log_probs, total_mass
+
+    def interventional_log_prob(self, values, latents, do_mask):
+        """Log-probability with do-variables excluded from the product."""
+        logits = self.forward(values, latents)
+        expanded_values = values.unsqueeze(1).expand(-1, latents.shape[1], -1)
+        log_prob = -F.binary_cross_entropy_with_logits(logits, expanded_values, reduction='none')
+        keep = (1.0 - do_mask.float()).unsqueeze(0).unsqueeze(0)
+        return (log_prob * keep).sum(dim=-1)
+
+    def compute_query_log_prob(self, do_values, query_values, mc_samples, device=None):
+        """Compute ``log P(query | do(...))`` by exact enumeration of free variables."""
+        if device is None:
+            device = next(self.parameters()).device
+
+        do_mask = T.zeros(self.num_variables, device=device)
+        for idx in do_values:
+            do_mask[idx] = 1.0
+
+        fixed = {}
+        fixed.update(do_values)
+        fixed.update(query_values)
+
+        free_indices = [i for i in range(self.num_variables) if i not in fixed]
+        num_free = len(free_indices)
+
+        if num_free == 0:
+            assignment = T.zeros(1, self.num_variables, device=device)
+            for idx, val in fixed.items():
+                assignment[0, idx] = val
+            latents = self.sample_latents(1, mc_samples, device)
+            cond = self.interventional_log_prob(assignment, latents, do_mask)
+            return T.logsumexp(cond, dim=1) - math.log(mc_samples)
+
+        bit_values = T.tensor([0.0, 1.0], device=device)
+        free_combos = T.cartesian_prod(*([bit_values] * num_free)).reshape(-1, num_free)
+        num_combos = free_combos.shape[0]
+
+        assignments = T.zeros(num_combos, self.num_variables, device=device)
+        for idx, val in fixed.items():
+            assignments[:, idx] = val
+        for col, idx in enumerate(free_indices):
+            assignments[:, idx] = free_combos[:, col]
+
+        shared_latents = self.sample_latents(1, mc_samples, device)
+        latents = shared_latents.expand(num_combos, -1, -1, -1)
+
+        cond = self.interventional_log_prob(assignments, latents, do_mask)
+        log_marginals = T.logsumexp(cond, dim=1) - math.log(mc_samples)
+        return T.logsumexp(log_marginals, dim=0)
+
+    def get_observed_adjacency(self):
+        return self.mask_module.get_observed_adjacency()
+
+    def expanded_gate_matrix(self):
+        return self.mask_module.expanded_gate_matrix()
+
+    def expanded_mask_weights(self):
+        return self.mask_module.expanded_mask_weights()
+
+    def dag_penalty(self):
+        return self.mask_module.dag_penalty()
+
+    def l1_penalty(self):
+        return self.mask_module.l1_penalty()
+
+    def collider_penalty(self):
+        return self.mask_module.collider_penalty()
+
+    def _sampling_dependency_scores(self):
+        return self.mask_module.observed_dependency_scores(self.num_variables)
+
+    def _build_confidence_order(self):
+        dep_scores = self._sampling_dependency_scores().clone()
+        dep_scores.fill_diagonal_(0.0)
+
+        remaining = set(range(self.num_variables))
+        order = []
+
+        while remaining:
+            available = []
+            for idx in remaining:
+                incoming = dep_scores[idx, list(remaining)].sum().item()
+                if incoming <= 1e-8:
+                    total_dep = dep_scores[idx].sum().item()
+                    available.append((total_dep, idx))
+
+            if available:
+                _, chosen = min(available)
+            else:
+                ranked = []
+                for idx in remaining:
+                    incoming = dep_scores[idx, list(remaining)].sum().item()
+                    total_dep = dep_scores[idx].sum().item()
+                    ranked.append((incoming, total_dep, idx))
+                _, _, chosen = min(ranked)
+
+            order.append(chosen)
+            remaining.remove(chosen)
+
+        return order
+
+    def sample_interventional(self, sample_count, do_values, device):
+        """Ancestral sampling with do-variables clamped to fixed values."""
+        latents = self.sample_latents(sample_count, 1, device=device)
+        values = T.zeros((sample_count, self.num_variables), device=device)
+
+        for idx, val in do_values.items():
+            values[:, idx] = val
+
+        update_order = self._build_confidence_order()
+        for coord in update_order:
+            if coord in do_values:
+                continue
+            logits = self.forward(values, latents).squeeze(1)
+            coord_logits = logits[:, coord:coord + 1]
+            values[:, coord] = self._sample_from_logits(coord_logits).squeeze(1)
+
+        return values
+
+    def sample_observational(self, sample_count, depth, device):
+        """Sample one row at a time in the model's ancestral order.
+
+        Used for validation: produces samples from ``P(V)`` (no
+        intervention) so the empirical table can be compared to the
+        ground-truth observational distribution. ``depth`` must equal
+        ``num_variables``.
+        """
+        if depth != self.num_variables:
+            raise ValueError(
+                "sample_observational requires depth={} for graph '{}'.".format(
+                    self.num_variables, self.graph))
+
+        latents = self.sample_latents(sample_count, 1, device=device)
+        values = T.zeros((sample_count, self.num_variables), device=device)
+
+        update_order = self._build_confidence_order()
+        if len(update_order) != depth:
+            raise ValueError(
+                "Sampling order must contain exactly {} variables.".format(depth))
+
+        for coord in update_order:
+            logits = self.forward(values, latents).squeeze(1)
+            coord_logits = logits[:, coord:coord + 1]
+            values[:, coord] = self._sample_from_logits(coord_logits).squeeze(1)
+
+        return values
+
+    # Backwards-compat: old callers use ``sample_chain``. New code should
+    # use ``sample_observational`` since the routine is graph-agnostic.
+    def sample_chain(self, sample_count, depth, device):
+        return self.sample_observational(sample_count, depth, device)
