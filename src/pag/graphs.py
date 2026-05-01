@@ -32,11 +32,18 @@ Conventions
       estimate ``sum_z P(target | do_var, Z=z) P(Z=z)`` as a candidate;
       lower / upper are the min / max across all three candidates.
     - ``'multi_backdoor_adjustment'``: candidates are
-      ``{P(target | do_var), sum_z P(target | do_var, Z=z) P(Z=z),
-        sum_w P(target | do_var, W=w) P(W=w), ...}`` -- one adjusted
-      estimate per variable in ``adjustment_variables``. The marginal
-      ``P(target)`` is NOT included in the candidate set (callers that
-      want it for logging can read ``p_marginal`` from the bound dict).
+      ``{P(target | do_var)} ∪ {one back-door adjusted estimate per
+      entry in ``adjustment_variables``}``. Each entry may be either a
+      single variable name (single-var adjustment ``sum_z P(target |
+      do_var, Z=z) P(Z=z)``) OR a list/tuple of names (joint adjustment
+      ``sum_{z1,z2,...} P(target | do_var, Z1=z1, Z2=z2, ...)
+      P(Z1=z1, Z2=z2, ...)``). For example
+      ``adjustment_variables=['Z', 'W', ['Z', 'W']]`` yields three
+      adjusted candidates -- one per Z, one per W, one per the joint
+      (Z, W). The marginal ``P(target)`` is included in the candidate
+      set iff ``include_marginal_in_bounds=True``; otherwise it is
+      reported in the bound dict's ``p_marginal`` field for diagnostics
+      but is not part of the lower / upper computation.
 * ``required_collider_patterns`` is the dual of ``collider_patterns``:
   triples ``(parent1, mid, parent2)`` whose absence is penalised. The
   collider_penalty term adds ``(1 - adj[p1, mid] * adj[p2, mid])`` per
@@ -57,6 +64,7 @@ class GraphConfig:
         bound_kind='conditional',
         adjustment_variable=None,
         adjustment_variables=None,
+        include_marginal_in_bounds=False,
     ):
         self.name = str(name)
         self.variable_names = [str(v).upper() for v in variable_names]
@@ -82,33 +90,64 @@ class GraphConfig:
         # Normalize adjustment variables. Accept either the legacy singular
         # ``adjustment_variable=str`` (used by 'backdoor_adjustment') or the
         # plural ``adjustment_variables=[...]`` (used by
-        # 'multi_backdoor_adjustment'). Internally store as a list, with
-        # ``adjustment_variable`` exposed as the first element for backwards
-        # compatibility with callers that read it as a string.
+        # 'multi_backdoor_adjustment'). For 'multi_backdoor_adjustment'
+        # each entry in ``adjustment_variables`` may itself be either a
+        # single variable name (single-var adjustment) or a list/tuple of
+        # names (joint adjustment over the joint marginal of those vars).
+        # Internally we store ``self.adjustment_variables`` as a list of
+        # tuples (length-1 for single-var, length>=2 for joint). The legacy
+        # ``self.adjustment_variable`` attribute exposes the first entry's
+        # first variable as a plain string for callers that still read it
+        # that way (only meaningful for 'backdoor_adjustment').
         if adjustment_variables is not None and adjustment_variable is not None:
             raise ValueError(
                 "Cannot pass both adjustment_variable and adjustment_variables.")
+
+        def _normalize_adj_entry(entry):
+            if isinstance(entry, (list, tuple, set)):
+                names = tuple(str(v).upper() for v in entry)
+                if not names:
+                    raise ValueError(
+                        "Empty joint adjustment entry in adjustment_variables.")
+            else:
+                names = (str(entry).upper(),)
+            for nm in names:
+                if nm not in self._name_to_idx:
+                    raise ValueError(
+                        "adjustment variable '{}' is not in variable_names {}.".format(
+                            nm, self.variable_names))
+            if len(set(names)) != len(names):
+                raise ValueError(
+                    "Joint adjustment entry has duplicate vars: {}.".format(names))
+            return names
+
         if adjustment_variables is not None:
-            adj_list = [str(v).upper() for v in adjustment_variables]
+            adj_list = [_normalize_adj_entry(e) for e in adjustment_variables]
         elif adjustment_variable is not None:
-            adj_list = [str(adjustment_variable).upper()]
+            adj_list = [_normalize_adj_entry(adjustment_variable)]
         else:
             adj_list = []
-        for adj in adj_list:
-            if adj not in self._name_to_idx:
+        # Reject duplicate adjustment SETS (treat as unordered).
+        seen = set()
+        for entry in adj_list:
+            key = tuple(sorted(entry))
+            if key in seen:
                 raise ValueError(
-                    "adjustment variable '{}' is not in variable_names {}.".format(
-                        adj, self.variable_names))
+                    "Duplicate adjustment entry {} in adjustment_variables.".format(entry))
+            seen.add(key)
+
         self.adjustment_variables = adj_list
-        self.adjustment_variable = adj_list[0] if adj_list else None
-        if self.bound_kind == 'backdoor_adjustment' and len(adj_list) != 1:
-            raise ValueError(
-                "bound_kind='backdoor_adjustment' requires exactly one"
-                " adjustment_variable; got {}.".format(adj_list))
+        self.adjustment_variable = adj_list[0][0] if adj_list else None
+        self.include_marginal_in_bounds = bool(include_marginal_in_bounds)
+        if self.bound_kind == 'backdoor_adjustment':
+            if len(adj_list) != 1 or len(adj_list[0]) != 1:
+                raise ValueError(
+                    "bound_kind='backdoor_adjustment' requires exactly one"
+                    " single-variable adjustment; got {}.".format(adj_list))
         if self.bound_kind == 'multi_backdoor_adjustment' and len(adj_list) < 2:
             raise ValueError(
                 "bound_kind='multi_backdoor_adjustment' requires at least two"
-                " adjustment_variables; got {}.".format(adj_list))
+                " adjustment entries; got {}.".format(adj_list))
 
     def _normalize_edge(self, edge):
         src, dst = edge
@@ -157,6 +196,47 @@ class GraphConfig:
         s, d = self.allowed_edges[k]
         return "{}_to_{}".format(s.lower(), d.lower())
 
+    def edge_pair_layout(self):
+        """Group ``allowed_edges`` into bidirectional pairs and singletons.
+
+        Returns ``(pairs, singletons)`` where:
+          * ``pairs`` is a tuple of ``(k_fwd, k_rev)`` -- one entry per
+            unordered pair ``{(s, d), (d, s)}`` that has BOTH directions
+            present in ``allowed_edges``. ``k_fwd < k_rev``: the lower
+            index is reported first so iteration order is deterministic.
+          * ``singletons`` is a tuple of edge indices ``k`` whose reverse
+            direction is NOT in ``allowed_edges``.
+
+        The two collections together partition ``range(num_allowed_edges)``
+        with no overlap. Used by the optional ``edge_pair_mode='exclusive2'``
+        feature on ``LearnableDAGAttentionMask`` to constrain
+        ``p(s->d) + p(d->s) = 1`` per pair (the user-facing prior
+        ``--edge-pair-mode`` flag in ``pag_main.py``).
+        """
+        edge_to_idx = {edge: k for k, edge in enumerate(self.allowed_edges)}
+        pairs = []
+        singletons = []
+        seen = set()
+        for k, (s, d) in enumerate(self.allowed_edges):
+            if k in seen:
+                continue
+            rev_k = edge_to_idx.get((d, s))
+            if rev_k is None:
+                singletons.append(k)
+                seen.add(k)
+                continue
+            if rev_k == k:
+                # Defensive: self-loops are already rejected in __init__,
+                # but guard against a zero-length pair just in case.
+                singletons.append(k)
+                seen.add(k)
+                continue
+            k_fwd, k_rev = (k, rev_k) if k < rev_k else (rev_k, k)
+            pairs.append((k_fwd, k_rev))
+            seen.add(k_fwd)
+            seen.add(k_rev)
+        return tuple(pairs), tuple(singletons)
+
     def collider_index_patterns(self):
         return [
             (self.name_to_idx(s1), self.name_to_idx(mid), self.name_to_idx(s2))
@@ -168,6 +248,20 @@ class GraphConfig:
             (self.name_to_idx(s1), self.name_to_idx(mid), self.name_to_idx(s2))
             for s1, mid, s2 in self.required_collider_patterns
         ]
+
+    @staticmethod
+    def adjustment_entry_key(entry):
+        """Stable string key for one adjustment entry (single or joint).
+
+        Single-var entry ``('Z',)`` -> ``'Z'``;
+        joint entry ``('Z', 'W')`` -> ``'Z_W'`` (variables joined by ``_``
+        in the order declared, NOT sorted, so the key matches the way
+        upstream metadata files name the joint adjustment metric, e.g.
+        ``true_adjusted_Z_W_P(Y=1 | do(X=0))`` in
+        ``four_clique_ground_truth_bounds.json``).
+        """
+        names = tuple(entry)
+        return "_".join(names)
 
     def fixed_adjacency_tensor(self, dtype=T.float32):
         n = self.num_variables
@@ -269,6 +363,38 @@ GRAPH_CONFIGS = {
         # Three GT bound candidates: P(Y|X), sum_z P(Y|X,z)P(z),
         # sum_w P(Y|X,w)P(w). Lower/upper = min/max over these three.
         adjustment_variables=['Z', 'W'],
+    ),
+    'four_clique': GraphConfig(
+        name='four_clique',
+        variable_names=['X', 'Y', 'Z', 'W'],
+        # No forbidden directed edges and no required edges (per spec):
+        # the model is allowed to consider every directed edge between
+        # the four variables, and must learn the structure unaided.
+        allowed_edges=[
+            ('X', 'Y'), ('X', 'Z'), ('X', 'W'),
+            ('Y', 'X'), ('Y', 'Z'), ('Y', 'W'),
+            ('Z', 'X'), ('Z', 'Y'), ('Z', 'W'),
+            ('W', 'X'), ('W', 'Y'), ('W', 'Z'),
+        ],
+        # Plausible "all observables affect Y" DAG used only by
+        # mask_structure='fixed' (not by REINFORCE). Picked to satisfy
+        # acyclicity over [X, Z, W, Y] -- four_clique data is shipped
+        # precomputed under dat/paper_bound_datasets/, so this fixed DAG
+        # is for diagnostic / fixed-structure baselines only.
+        fixed_dag_edges=[('X', 'Y'), ('X', 'Z'), ('X', 'W'),
+                         ('Z', 'Y'), ('W', 'Y'), ('Z', 'W')],
+        # No FORBIDDEN or REQUIRED collider patterns.
+        collider_patterns=[],
+        required_collider_patterns=[],
+        bound_kind='multi_backdoor_adjustment',
+        # Five GT bound candidates per the four_clique spec:
+        #   P(Y), P(Y|X), sum_z P(Y|X,z)P(z), sum_w P(Y|X,w)P(w),
+        #   sum_{z,w} P(Y|X,z,w) P(z,w).
+        # Marginal P(Y) is included via include_marginal_in_bounds=True;
+        # the joint (Z, W) entry below adds the joint backdoor candidate
+        # alongside the two single-var ones.
+        adjustment_variables=['Z', 'W', ['Z', 'W']],
+        include_marginal_in_bounds=True,
     ),
 }
 

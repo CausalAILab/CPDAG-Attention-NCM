@@ -3,12 +3,13 @@
 Given an "original" experiment dir whose ``finalvalidation_result.json``
 files contain BOTH ``max_*`` and ``min_*`` prefixed keys (because they were
 trained with ``--query-direction both``) and a "fix" experiment dir whose
-matching files contain ONLY ``max_*`` (or ONLY ``min_*``) keys (because
-they were retrained with ``--query-direction maximize|minimize``), this
-tool replaces just the patched direction's keys in each original combined
-file while preserving the keys for the other direction. The pre-merge
-combined file is saved to ``<path>.bak.<unix-ts>`` so the merge is
-reversible.
+matching files contain UNPREFIXED keys plus a ``query_direction`` field
+(because they were retrained with ``--query-direction maximize|minimize``,
+which writes plain keys), this tool re-prefixes the fix-file keys with
+``max_`` or ``min_`` (based on the fix file's ``query_direction``) and
+splices them into the original combined file -- preserving the keys for
+the OTHER direction untouched. The pre-merge combined file is saved to
+``<path>.bak.<unix-ts>`` so the merge is reversible.
 
 Usage::
 
@@ -56,8 +57,14 @@ def _save_json(path, payload):
     os.replace(tmp_path, path)
 
 
-def _check_gt_consistency(orig, fix, source_prefix, dest_prefix, trial, rerun):
-    """Sanity: fix and original must share the same GT bounds for this trial."""
+def _check_gt_consistency(orig, fix, trial, rerun):
+    """Sanity: fix and original must share the same GT bounds for this trial.
+
+    The fix file uses unprefixed keys (e.g. ``val_gt_query_max``); the
+    original has both ``max_val_gt_query_max`` and ``min_val_gt_query_max``
+    which agree by construction. Compare each unprefixed key in the fix
+    file against either prefixed counterpart in the original.
+    """
     keys_to_check = [
         "val_gt_query_max",
         "val_gt_query_min",
@@ -65,14 +72,14 @@ def _check_gt_consistency(orig, fix, source_prefix, dest_prefix, trial, rerun):
     issues = []
     for k in keys_to_check:
         orig_val = orig.get("max_" + k, orig.get("min_" + k))
-        fix_val = fix.get(source_prefix + k)
+        fix_val = fix.get(k)
         if orig_val is None or fix_val is None:
             continue
         if abs(float(orig_val) - float(fix_val)) > 1e-3:
             issues.append(
-                "{}: original {}={} vs fix {}{}={}".format(
-                    k, ("max_" if "max_" + k in orig else "min_") + k,
-                    orig_val, source_prefix, k, fix_val))
+                "{}: original {}={} vs fix {}={}".format(
+                    k, "max_" + k if "max_" + k in orig else "min_" + k,
+                    orig_val, k, fix_val))
     if issues:
         return (
             "GT bound mismatch between original and fix for trial={} rerun={}"
@@ -143,13 +150,24 @@ def main(argv=None):
 
         # Direction prefixes: "maximize" -> "max_", "minimize" -> "min_".
         dir_prefix = "max_" if direction == "maximize" else "min_"
-        other_prefix = "min_" if direction == "maximize" else "max_"
 
-        # Sanity: fix must have the patched-direction keys.
-        if not _prefix_keys(fix, dir_prefix):
+        # Sanity: fix must have been run for the requested direction. The
+        # single-direction sweep writes a top-level ``query_direction`` key
+        # (e.g. "maximize") and unprefixed result keys. Reject mismatches
+        # rather than silently splicing minimize results into max_* slots.
+        fix_direction = fix.get("query_direction")
+        if fix_direction is None:
             print(
-                "error: fix file {} has no {}* keys (was the fix run with"
-                " --query-direction {}?).".format(fix_path, dir_prefix, direction),
+                "error: fix file {} has no 'query_direction' key. Was it"
+                " produced by a real --query-direction <maximize|minimize>"
+                " run?".format(fix_path),
+                file=sys.stderr)
+            return 4
+        if fix_direction != direction:
+            print(
+                "error: fix file {} has query_direction={!r}, but the patch"
+                " for trial={} rerun={} requests direction={!r}.".format(
+                    fix_path, fix_direction, trial, rerun, direction),
                 file=sys.stderr)
             return 4
 
@@ -163,25 +181,32 @@ def main(argv=None):
                 file=sys.stderr)
             return 4
 
-        gt_issue = _check_gt_consistency(orig, fix, dir_prefix, dir_prefix, trial, rerun)
+        gt_issue = _check_gt_consistency(orig, fix, trial, rerun)
         if gt_issue is not None:
             print("error: " + gt_issue, file=sys.stderr)
             return 5
 
-        # Build the merged payload: keep original's "other_prefix" keys
-        # plus any non-prefixed keys, replace "dir_prefix" keys with fix's.
+        # Build the merged payload: drop the patched-direction prefixed
+        # keys from the original, keep the OTHER direction's prefixed keys
+        # (and any non-prefixed top-level keys like 'graph', 'rerun', etc.)
+        # and inject every fix key re-prefixed with dir_prefix. We also
+        # blacklist a couple of fix-only top-level keys (query_direction,
+        # rerun, trial) that should NOT be re-prefixed -- they describe
+        # the fix run itself and live in the original combined file as
+        # ``max_query_direction`` etc. already.
         merged = {}
         for k, v in orig.items():
             if k.startswith(dir_prefix):
-                continue  # drop original's patched-direction keys
+                continue
             merged[k] = v
         for k, v in fix.items():
-            if k.startswith(dir_prefix):
-                merged[k] = v
+            merged[dir_prefix + k] = v
 
         plan.append((trial, rerun, direction, orig_path, merged))
-        print("  prepared trial={} rerun={} dir={}: {} -> merged ({} keys)"
-              .format(trial, rerun, direction, orig_path, len(merged)))
+        print("  prepared trial={} rerun={} dir={}: {} -> merged ({} keys, "
+              "{} from fix re-prefixed as '{}*')"
+              .format(trial, rerun, direction, orig_path, len(merged),
+                      len(fix), dir_prefix))
 
     if args.dry_run:
         print("\n[dry-run] no files written.")

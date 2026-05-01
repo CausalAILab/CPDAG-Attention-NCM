@@ -136,6 +136,33 @@ def parse_args():
                         help="optional normalization for W; 'sum' divides the adjacency by the sum of all entries")
     parser.add_argument('--gate-floor', type=float, default=0.05,
                         help="delta in g = delta + (1 - delta) * sigmoid(a) for post-softmax graph gating")
+    parser.add_argument('--edge-pair-mode', default='independent',
+                        choices=['independent', 'exclusive2'],
+                        help=("how to compute per-edge probabilities."
+                              " 'independent' (default): p_k ="
+                              " sigmoid(edge_logits[k]) per edge, no"
+                              " constraint between paired directions or"
+                              " between paired/singleton edges (legacy"
+                              " behavior). 'exclusive2': encodes the"
+                              " prior 'every entry in allowed_edges is a"
+                              " slot where an edge MUST exist; the only"
+                              " learnable thing is direction (when both"
+                              " are allowed)'. Concretely: for each"
+                              " bidirectional pair (s->d, d->s),"
+                              " p(s->d) = sigmoid(logit_fwd - logit_rev)"
+                              " and p(d->s) = 1 - p(s->d) (sum to 1);"
+                              " for each singleton edge (no reverse in"
+                              " allowed_edges), p_k = 1.0 deterministically"
+                              " -- the singleton is structurally pinned"
+                              " present and its logit becomes vestigial"
+                              " (no gradient through edge_probs);"
+                              " additionally, for each required collider"
+                              " (p1, mid, p2) declared on the graph, BOTH"
+                              " p1->mid and p2->mid are pinned to p=1 and"
+                              " any paired reverse direction (mid->p1,"
+                              " mid->p2) is pinned to p=0, making the soft"
+                              " --lambda-collider penalty redundant for the"
+                              " required-collider portion."))
     parser.add_argument('--lambda-dag', type=float, default=3,
                         help="coefficient for the DAG penalty")
     parser.add_argument('--lambda-l1', type=float, default=0.0,
@@ -421,6 +448,7 @@ def build_hyperparams(args):
         'mask-init-std': args.mask_init_std,
         'adjacency-normalization': args.adjacency_normalization,
         'gate-floor': args.gate_floor,
+        'edge-pair-mode': args.edge_pair_mode,
         'lambda-dag': args.lambda_dag,
         'lambda-l1': args.lambda_l1,
         'lambda-collider': args.lambda_collider,
