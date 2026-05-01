@@ -325,6 +325,7 @@ class PAGPipeline(pl.LightningModule):
             dropout=hyperparams.get('dropout', 0.0),
             latent_prior=hyperparams.get('latent-prior', 'normal'),
             residual=hyperparams.get('residual', True),
+            edge_pair_mode=hyperparams.get('edge-pair-mode', 'independent'),
         )
         self.initial_adjacency = self.model.get_observed_adjacency().detach().cpu().clone()
 
@@ -579,7 +580,10 @@ class PAGPipeline(pl.LightningModule):
                 rank = [0] * n
                 for pos, node in enumerate(perm):
                     rank[node] = pos
-                edge_probs = T.sigmoid(mod.edge_logits.detach())
+                # edge_probs() respects edge_pair_mode: under exclusive2
+                # paired probabilities are softmax-derived, singletons are
+                # plain sigmoid (same as the old code path for those).
+                edge_probs = mod.edge_probs(detach=True)
                 W = edge_probs.new_zeros(n, n)
                 for k, src, dst in mod._EDGE_POSITIONS:
                     if rank[src] < rank[dst] and float(edge_probs[k]) > 0.1:
@@ -618,7 +622,12 @@ class PAGPipeline(pl.LightningModule):
                     'edge_confidence': 1.0, 'order_confidence': 1.0,
                 }
 
-            edge_probs = T.sigmoid(mod.edge_logits.detach())
+            # edge_probs() respects edge_pair_mode. Under 'exclusive2'
+            # the per-pair max(p, 1-p) confidence is identical to
+            # max(p_fwd, p_rev) since p_rev = 1 - p_fwd, so the existing
+            # max(p, 1-p) formula remains correct (and the two edges in a
+            # pair carry the same confidence value, which is expected).
+            edge_probs = mod.edge_probs(detach=True)
             per_edge_conf = [
                 max(float(edge_probs[k]), 1.0 - float(edge_probs[k]))
                 for k in range(num_edges)
@@ -1199,6 +1208,17 @@ class PAGPipeline(pl.LightningModule):
                     cand_parts.append("P(Y|X)={:.6f}".format(float(p_cond)))
                 if p_adj is not None:
                     cand_parts.append("P_adjusted={:.6f}".format(float(p_adj)))
+                # Multi-adjustment graphs (square, four_clique) expose one
+                # adjusted estimate per entry under p_adjusted_by_var; the
+                # key is the variable name for single-var adjustments
+                # ('Z'/'W') or the underscored joint key for joint
+                # adjustments ('Z_W'). Print them in declaration order so
+                # the per-epoch log makes the candidate spread obvious.
+                by_var = bounds_dict.get('p_adjusted_by_var') or {}
+                for k, v in by_var.items():
+                    if v is None:
+                        continue
+                    cand_parts.append("P_adj[{}]={:.6f}".format(k, float(v)))
                 return "  ".join(cand_parts)
 
             gt_line = _fmt_candidates(self.query_bounds)
@@ -1255,6 +1275,10 @@ class PAGPipeline(pl.LightningModule):
                 val = bounds.get(key)
                 if val is not None:
                     cand_parts.append("{}={:.6f}".format(label, float(val)))
+            for k, v in (bounds.get('p_adjusted_by_var') or {}).items():
+                if v is None:
+                    continue
+                cand_parts.append("p_adjusted[{}]={:.6f}".format(k, float(v)))
             cand_line = ("  " + "  ".join(cand_parts) + "\n") if cand_parts else ""
             rank_zero_info(
                 "Query bounds from metadata override:\n"
@@ -1283,6 +1307,9 @@ class PAGPipeline(pl.LightningModule):
         ]
         if 'p_adjusted' in bounds and bounds['p_adjusted'] is not None:
             msg_lines.append("  p_adjusted={:.6f}".format(bounds['p_adjusted']))
+        for k, v in (bounds.get('p_adjusted_by_var') or {}).items():
+            if v is not None:
+                msg_lines.append("  p_adjusted[{}]={:.6f}".format(k, float(v)))
         msg_lines.append(
             "  lower={lower:.6f} (= {lower_from})\n"
             "  upper={upper:.6f} (= {upper_from})".format(**bounds)

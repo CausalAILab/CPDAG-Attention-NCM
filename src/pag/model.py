@@ -47,6 +47,8 @@ class LearnableDAGAttentionMask(nn.Module):
     file.
     """
 
+    EDGE_PAIR_MODES = ("independent", "exclusive2")
+
     def __init__(
         self,
         seq_len,
@@ -60,6 +62,7 @@ class LearnableDAGAttentionMask(nn.Module):
         adjacency_normalization="none",
         gate_floor=0.05,
         dag_constraint_normalize=False,
+        edge_pair_mode="independent",
     ):
         super().__init__()
         self.graph_config = get_graph_config(graph)
@@ -78,6 +81,10 @@ class LearnableDAGAttentionMask(nn.Module):
             raise ValueError("dagma_s must be positive.")
         if gate_floor < 0 or gate_floor >= 1:
             raise ValueError("gate_floor must lie in [0, 1).")
+        if edge_pair_mode not in self.EDGE_PAIR_MODES:
+            raise ValueError(
+                "edge_pair_mode must be one of {}, got {!r}.".format(
+                    self.EDGE_PAIR_MODES, edge_pair_mode))
         # 'fixed-chain' is the legacy alias for 'fixed'; both pin the
         # adjacency to graph_config.fixed_dag_edges.
         if mask_structure == "fixed-chain":
@@ -103,6 +110,81 @@ class LearnableDAGAttentionMask(nn.Module):
         # construction; accessed by sample_hard_adjacency, project to order,
         # and the pipeline's MAP decode.
         self._edge_positions = self.graph_config.edge_position_tuples()
+
+        # Optional 2-way-softmax constraint on bidirectional edge pairs.
+        # When edge_pair_mode='exclusive2', for each pair (k_fwd, k_rev) of
+        # bidirectional edges we set p(s->d) = sigmoid(logit_fwd - logit_rev)
+        # and p(d->s) = 1 - p(s->d), so the two probabilities sum to 1
+        # (no "both" or "neither" outcome at the soft-prob level).
+        # Singleton edges (no reverse direction in allowed_edges) are
+        # deterministically pinned to 1.0 -- under the exclusive2 prior
+        # ("every entry in allowed_edges represents a slot where an edge
+        # MUST exist"), a singleton has no alternative direction, so it
+        # is structurally guaranteed to be present.
+        self.edge_pair_mode = edge_pair_mode
+        edge_pairs, edge_singletons = self.graph_config.edge_pair_layout()
+        self._edge_pair_indices = edge_pairs        # tuple of (k_fwd, k_rev)
+        self._edge_singleton_indices = edge_singletons   # tuple of k
+        if edge_pair_mode == "exclusive2" and not edge_pairs:
+            # Asking for the constrained mode on a graph with zero
+            # bidirectional pairs is almost certainly a user mistake.
+            raise ValueError(
+                "edge_pair_mode='exclusive2' requested on graph '{}' which has"
+                " no bidirectional edge pairs in allowed_edges; the flag would"
+                " be a silent no-op.".format(graph))
+
+        # Required-collider pinning under exclusive2: each pattern
+        # (p1, mid, p2) declared by the graph means BOTH p1->mid and
+        # p2->mid are required. Under exclusive2 we pin those edges to 1
+        # deterministically and pin the reverse direction of any paired
+        # required edge to 0. The reverse pinning matters: it forces the
+        # softmax mass entirely onto the required orientation rather than
+        # leaving it to the soft --lambda-collider penalty to fight for.
+        # Implementation note: pinning is built ONCE here so that
+        # ``edge_probs`` and ``sample_hard_adjacency`` can short-circuit
+        # to the deterministic value cheaply per-step. In 'independent'
+        # mode this whole block is a no-op (the two sets stay empty), so
+        # legacy behavior is unaffected.
+        self._pinned_present_indices = ()  # tuple of edge-idx -> p_k = 1
+        self._pinned_absent_indices = ()   # tuple of edge-idx -> p_k = 0
+        if edge_pair_mode == "exclusive2":
+            edge_to_idx = {edge: k for k, edge in enumerate(self.graph_config.allowed_edges)}
+            pair_partner = {}  # k_fwd -> k_rev (and vice versa)
+            for k_fwd, k_rev in edge_pairs:
+                pair_partner[k_fwd] = k_rev
+                pair_partner[k_rev] = k_fwd
+            present, absent = set(), set()
+            conflicts = []
+            for p1, mid, p2 in self.graph_config.required_collider_patterns:
+                for parent in (p1, p2):
+                    edge = (parent, mid)
+                    k = edge_to_idx.get(edge)
+                    if k is None:
+                        # The graph config declares a required collider whose
+                        # parent->mid direction is not even in allowed_edges.
+                        # Refuse: the collider can never be satisfied by the
+                        # model and silently dropping the constraint would be
+                        # confusing. (Independent mode does not raise here
+                        # because the soft collider penalty still operates
+                        # on whatever soft adjacency entry exists; under
+                        # pinning we want the contradiction surfaced.)
+                        raise ValueError(
+                            "graph '{}' declares required collider {!r} but"
+                            " {}->{} is not in allowed_edges; cannot pin under"
+                            " edge_pair_mode='exclusive2'.".format(
+                                graph, (p1, mid, p2), parent, mid))
+                    present.add(k)
+                    if k in pair_partner:
+                        absent.add(pair_partner[k])
+            for k in present & absent:
+                src, dst = self.graph_config.allowed_edges[k]
+                conflicts.append("{}->{} required as both PRESENT and ABSENT".format(src, dst))
+            if conflicts:
+                raise ValueError(
+                    "graph '{}' has conflicting required_collider_patterns under"
+                    " edge_pair_mode='exclusive2': {}.".format(graph, "; ".join(conflicts)))
+            self._pinned_present_indices = tuple(sorted(present))
+            self._pinned_absent_indices = tuple(sorted(absent))
 
         allow = self.graph_config.attention_allow_mask()
         self.register_buffer('allow_mask', allow)
@@ -152,6 +234,93 @@ class LearnableDAGAttentionMask(nn.Module):
             return True
         return False
 
+    def edge_probs(self, detach=False):
+        """Per-edge presence probability vector ``p_k`` over allowed edges.
+
+        Branches on ``edge_pair_mode``:
+          * ``'independent'`` (default): ``p_k = sigmoid(edge_logits[k])``
+            for every allowed edge -- the legacy independent-Bernoulli
+            interpretation, fully backwards-compatible with all prior
+            sweeps. Probabilities of (s->d) and (d->s) are unconstrained
+            so ``p(s->d) + p(d->s)`` lies anywhere in [0, 2].
+          * ``'exclusive2'``: encodes the prior "every entry in
+            ``allowed_edges`` represents a slot where an edge MUST exist;
+            the only learnable thing is which direction (when both are
+            allowed)." Concretely:
+            - For every paired ``(k_fwd, k_rev)`` we apply a 2-way
+              softmax on the pair logits, i.e.
+              ``p(s->d) = sigmoid(logit_fwd - logit_rev)`` and
+              ``p(d->s) = 1 - p(s->d)``. The two probabilities sum to 1
+              exactly.
+            - For every SINGLETON edge (no reverse counterpart in
+              ``allowed_edges``) we set ``p_k = 1.0`` deterministically.
+              A singleton has no alternative direction, so under the
+              "an edge must exist here" prior it is structurally
+              guaranteed to be present. Its ``edge_logits[k]`` becomes
+              vestigial -- no gradient flows through ``edge_probs`` to
+              it (sampling is deterministic).
+            - For every required collider ``(p1, mid, p2)`` declared on
+              the graph, BOTH parent edges ``p1->mid`` and ``p2->mid``
+              are pinned to ``p = 1`` (overriding the pair softmax) and
+              the reverse direction ``mid->p1`` / ``mid->p2`` of any
+              paired required edge is pinned to ``p = 0``. The resulting
+              edges become deterministic; their logits are vestigial in
+              the same sense as singletons. The soft
+              ``--lambda-collider`` penalty becomes redundant for these
+              required-collider edges (it still applies to forbidden
+              colliders).
+
+        ``detach=True`` returns a copy with no grad attached -- useful for
+        the pipeline's confidence / MAP-decode helpers.
+        """
+        logits = self.edge_logits.detach() if detach else self.edge_logits
+        if self.edge_pair_mode == "independent":
+            return T.sigmoid(logits)
+
+        # exclusive2: per-edge probability vector with paired entries from
+        # the 2-way softmax (gradient flows to BOTH logits in the pair via
+        # the difference) and singletons pinned to 1.0 (deterministic; no
+        # gradient to the singleton's logit through this term). We assemble
+        # the vector via index_put on a fresh zeros tensor so autograd
+        # tracks each contribution cleanly.
+        probs = logits.new_zeros(logits.shape[0])
+        if self._edge_pair_indices:
+            fwd_idx = T.tensor([p[0] for p in self._edge_pair_indices],
+                               device=logits.device, dtype=T.long)
+            rev_idx = T.tensor([p[1] for p in self._edge_pair_indices],
+                               device=logits.device, dtype=T.long)
+            p_fwd = T.sigmoid(logits[fwd_idx] - logits[rev_idx])
+            probs = probs.index_put((fwd_idx,), p_fwd)
+            probs = probs.index_put((rev_idx,), 1.0 - p_fwd)
+        if self._edge_singleton_indices:
+            sing_idx = T.tensor(list(self._edge_singleton_indices),
+                                device=logits.device, dtype=T.long)
+            probs = probs.index_put(
+                (sing_idx,),
+                T.ones(len(self._edge_singleton_indices),
+                       device=logits.device, dtype=logits.dtype),
+            )
+        # Required-collider pinning takes precedence over both pair
+        # softmax and singleton pinning. We apply it last so the
+        # deterministic 0/1 values overwrite anything previously written.
+        if self._pinned_present_indices:
+            idx = T.tensor(list(self._pinned_present_indices),
+                           device=logits.device, dtype=T.long)
+            probs = probs.index_put(
+                (idx,),
+                T.ones(len(self._pinned_present_indices),
+                       device=logits.device, dtype=logits.dtype),
+            )
+        if self._pinned_absent_indices:
+            idx = T.tensor(list(self._pinned_absent_indices),
+                           device=logits.device, dtype=T.long)
+            probs = probs.index_put(
+                (idx,),
+                T.zeros(len(self._pinned_absent_indices),
+                        device=logits.device, dtype=logits.dtype),
+            )
+        return probs
+
     def get_raw_observed_adjacency(self):
         if self._override_adjacency is not None:
             return self._override_adjacency
@@ -159,7 +328,7 @@ class LearnableDAGAttentionMask(nn.Module):
             return self.fixed_adjacency
         if bool(self.has_frozen_adjacency.item()):
             return self.frozen_adjacency
-        weights = T.sigmoid(self.edge_logits)
+        weights = self.edge_probs()
         adjacency = weights.new_zeros(self.num_variables, self.num_variables)
         for k, src, dst in self._edge_positions:
             adjacency[src, dst] = weights[k]
@@ -243,12 +412,45 @@ class LearnableDAGAttentionMask(nn.Module):
         for pos, node in enumerate(perm):
             rank[node] = pos
 
-        edge_probs = T.sigmoid(self.edge_logits)
+        # Per-edge presence probabilities. Under edge_pair_mode='exclusive2'
+        # paired probabilities sum to 1 by construction; singletons are
+        # pinned to 1.0 (must-exist edge with no alternative direction);
+        # required-collider parents are pinned to 1.0 (and the reverse
+        # direction of any paired required edge is pinned to 0.0). For
+        # any of those deterministic edges we SKIP the Bernoulli draw
+        # entirely -- the value is assigned by the order/pin and the
+        # log-prob contribution is 0. Stochastic Bernoulli sampling
+        # remains for paired non-pinned edges.
+        edge_probs = self.edge_probs()
         W_hard = edge_probs.new_zeros(self.num_variables, self.num_variables)
         log_prob_edges = edge_probs.new_zeros(())
+        # Fast lookups: which allowed-edge indices are deterministic
+        # (singleton / pinned present / pinned absent)? Empty under
+        # 'independent' mode, so the legacy Bernoulli loop body runs
+        # unchanged for every edge.
+        if self.edge_pair_mode == "exclusive2":
+            singleton_set = set(self._edge_singleton_indices)
+            pinned_present_set = set(self._pinned_present_indices)
+            pinned_absent_set = set(self._pinned_absent_indices)
+        else:
+            singleton_set = pinned_present_set = pinned_absent_set = set()
 
         for edge_idx, src, dst in self._edge_positions:
             if rank[src] < rank[dst]:
+                if edge_idx in pinned_present_set or edge_idx in singleton_set:
+                    # Deterministic present: either a required-collider
+                    # parent (pinned by graph_config) or an exclusive2
+                    # singleton (no alternative direction). No Bernoulli,
+                    # no log-prob contribution; logit is vestigial.
+                    W_hard = W_hard.clone()
+                    W_hard[src, dst] = 1.0
+                    continue
+                if edge_idx in pinned_absent_set:
+                    # Deterministic absent: the reverse direction of a
+                    # required-collider parent paired edge. Order may
+                    # still nominate it; we just leave W_hard[src,dst]=0
+                    # (its initial value) and skip Bernoulli.
+                    continue
                 p = edge_probs[edge_idx]
                 sample = T.bernoulli(p)
                 W_hard = W_hard.clone()
@@ -493,6 +695,7 @@ class PAGModel(nn.Module):
         latent_prior="normal",
         residual=True,
         dag_constraint_normalize=False,
+        edge_pair_mode="independent",
     ):
         super().__init__()
         self.graph_config = get_graph_config(graph)
@@ -535,6 +738,7 @@ class PAGModel(nn.Module):
             adjacency_normalization=adjacency_normalization,
             gate_floor=gate_floor,
             dag_constraint_normalize=dag_constraint_normalize,
+            edge_pair_mode=edge_pair_mode,
         )
 
         self.blocks = nn.ModuleList([

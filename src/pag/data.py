@@ -526,14 +526,40 @@ def estimate_query_from_table(prob_table, do_vars, query_vars, variable_names):
     return float(cond_slice.groupby(q_name)['P(V)'].sum().get(q_val, 0.0)) / p_do
 
 
-def _backdoor_adjusted_estimate(df, do_name, do_val, q_name, q_val, adj_name):
-    """Compute ``sum_z P(q=q_val | do=do_val, adj=z) * P(adj=z)`` from prob_table."""
-    adj_marginal = df.groupby(adj_name)['P(V)'].sum()
+def _backdoor_adjusted_estimate(df, do_name, do_val, q_name, q_val, adj_names):
+    """Compute the back-door adjusted estimate for an adjustment set.
+
+    ``adj_names`` may be a single variable name (str) or a sequence of
+    variable names. For a sequence, this computes the JOINT back-door
+    estimate ``sum_{z1, z2, ...} P(q=q_val | do=do_val, Z1=z1, Z2=z2, ...)
+    P(Z1=z1, Z2=z2, ...)``, summing over the joint marginal of those
+    adjustment variables. The single-name case reduces to the textbook
+    ``sum_z P(q | do, Z=z) P(Z=z)`` formula.
+    """
+    if isinstance(adj_names, str):
+        adj_cols = [adj_names]
+    else:
+        adj_cols = list(adj_names)
+    if not adj_cols:
+        raise ValueError(
+            "_backdoor_adjusted_estimate: adj_names must be non-empty.")
+
+    joint_marginal = df.groupby(adj_cols)['P(V)'].sum()
     total = 0.0
-    for adj_val, p_adj in adj_marginal.items():
+    for adj_key, p_adj in joint_marginal.items():
         if p_adj <= 0:
             continue
-        slab = df[(df[do_name] == do_val) & (df[adj_name] == adj_val)]
+        # Build a row-mask for this joint adjustment-cell. ``adj_key`` is
+        # a scalar when there's a single adjustment column and a tuple
+        # of values when there are multiple; normalise to a tuple.
+        if not isinstance(adj_key, tuple):
+            adj_key_tuple = (adj_key,)
+        else:
+            adj_key_tuple = adj_key
+        mask = (df[do_name] == do_val)
+        for col, val in zip(adj_cols, adj_key_tuple):
+            mask = mask & (df[col] == val)
+        slab = df[mask]
         joint = float(slab['P(V)'].sum())
         if joint <= 0:
             continue
@@ -599,28 +625,40 @@ def compute_query_bounds(prob_table, do_vars, query_vars, variable_names, graph=
     p_adjusted_by_var = {}
 
     if bound_kind == 'multi_backdoor_adjustment':
-        # Candidate set per the multi-backdoor spec: P(target | do_var) and
-        # one back-door adjusted estimate per adjustment variable. Marginal
-        # P(target) is reported in the output dict for diagnostics but is
-        # NOT in the candidate set used to derive lower / upper.
-        adj_names = list(graph_config.adjustment_variables)
-        if not adj_names:
+        # Candidate set per the multi-backdoor spec: P(target | do_var) +
+        # one back-door adjusted estimate per entry in adjustment_variables.
+        # Each entry may be a single variable (single-var adjustment) or a
+        # tuple of variables (joint adjustment over their joint marginal).
+        # Marginal P(target) is reported in the output dict for diagnostics
+        # by default; it is added to the candidate set iff the graph
+        # config sets include_marginal_in_bounds=True.
+        adj_entries = list(graph_config.adjustment_variables)
+        if not adj_entries:
             raise ValueError(
                 "graph='{}' has bound_kind='multi_backdoor_adjustment' but"
                 " no adjustment_variables.".format(graph))
-        candidates = [(p_target_given_do, cond_label)]
-        for adj_name in adj_names:
-            if adj_name not in var_cols:
-                raise ValueError(
-                    "adjustment variable '{}' missing from {}.".format(adj_name, var_cols))
+        candidates = []
+        if getattr(graph_config, 'include_marginal_in_bounds', False):
+            candidates.append((p_target, marginal_label))
+        candidates.append((p_target_given_do, cond_label))
+        for entry in adj_entries:
+            entry_names = tuple(entry)  # normalised in GraphConfig
+            for nm in entry_names:
+                if nm not in var_cols:
+                    raise ValueError(
+                        "adjustment variable '{}' missing from {}.".format(nm, var_cols))
             p_adj = _backdoor_adjusted_estimate(
-                df, do_name, do_val, q_name, q_val, adj_name)
-            label = ("sum_{adj}=z P({q}={qv} | {do}={dv}, {adj}=z)"
-                     " P({adj}=z)").format(
-                adj=adj_name, q=q_name, qv=int(q_val),
+                df, do_name, do_val, q_name, q_val, list(entry_names))
+            joint_str = ", ".join("{}=z_{}".format(nm, nm) for nm in entry_names)
+            joint_str_p = ", ".join("{}=z_{}".format(nm, nm) for nm in entry_names)
+            label = ("sum_{joint} P({q}={qv} | {do}={dv}, {joint})"
+                     " P({jointp})").format(
+                joint=joint_str, jointp=joint_str_p,
+                q=q_name, qv=int(q_val),
                 do=do_name, dv=int(do_val))
             candidates.append((p_adj, label))
-            p_adjusted_by_var[adj_name] = float(p_adj)
+            entry_key = type(graph_config).adjustment_entry_key(entry_names)
+            p_adjusted_by_var[entry_key] = float(p_adj)
     else:
         candidates = [
             (p_target, marginal_label),
@@ -731,11 +769,14 @@ def load_paper_bound_ground_truth(num_rows, graph_name, trial_index,
     p_adjusted = metrics.get(
         "true_adjusted_P({}={} | do({}={}))".format(q_name, int(q_val), do_name, int(do_val)))
 
-    # Multi-adjustment metadata schema (used by 'square'): one
-    # ``true_adjusted_<VAR>_P(...)`` metric per adjustment variable, e.g.
-    # ``true_adjusted_Z_P(Y=1 | do(X=0))`` and
-    # ``true_adjusted_W_P(Y=1 | do(X=0))``. Collect all matching keys so the
-    # bound dict carries them through for diagnostics / plotting.
+    # Multi-adjustment metadata schema (used by 'square' and 'four_clique'):
+    # one ``true_adjusted_<KEY>_P(...)`` metric per adjustment entry, where
+    # ``<KEY>`` is the variable name for single-var adjustments
+    # (e.g. ``true_adjusted_Z_P(Y=1 | do(X=0))``) or the entry's variable
+    # names joined by ``_`` for joint adjustments (e.g.
+    # ``true_adjusted_Z_W_P(Y=1 | do(X=0))`` for the joint (Z, W)
+    # back-door). Collect all matching keys so the bound dict carries
+    # them through for diagnostics / plotting / data-filter pairwise gaps.
     p_adjusted_by_var = {}
     prefix = "true_adjusted_"
     suffix = "_P({}={} | do({}={}))".format(q_name, int(q_val), do_name, int(do_val))
