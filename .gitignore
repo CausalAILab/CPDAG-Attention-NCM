@@ -143,3 +143,6 @@ logs/
 
 # Large paper datasets — fetch separately, not tracked in git
 dat/paper_bound_datasets/
+
+# Local data dir (symlinked to external storage)
+/dat

@@ -696,6 +696,7 @@ class PAGModel(nn.Module):
         residual=True,
         dag_constraint_normalize=False,
         edge_pair_mode="independent",
+        v_sizes=None,
     ):
         super().__init__()
         self.graph_config = get_graph_config(graph)
@@ -705,6 +706,34 @@ class PAGModel(nn.Module):
             raise ValueError(
                 "graph '{}' expects {} variables, got num_variables={}.".format(
                     graph, self.graph_config.num_variables, num_variables))
+
+        # Per-variable feature dimensions. v_sizes accepts a dict
+        # {var_name: int} or a list aligned with graph_config.variable_names.
+        # None defaults to scalar (1) for every variable, preserving the
+        # historical dim=1 binary behavior bitwise.
+        if v_sizes is None:
+            v_sizes_list = [1] * num_variables
+        elif isinstance(v_sizes, dict):
+            missing = [v for v in self.graph_config.variable_names if v not in v_sizes]
+            if missing:
+                raise ValueError(
+                    "v_sizes dict missing entries for variables: {}".format(missing))
+            v_sizes_list = [int(v_sizes[v]) for v in self.graph_config.variable_names]
+        else:
+            v_sizes_list = [int(s) for s in v_sizes]
+            if len(v_sizes_list) != num_variables:
+                raise ValueError(
+                    "v_sizes length {} does not match num_variables={}.".format(
+                        len(v_sizes_list), num_variables))
+        if any(s < 1 for s in v_sizes_list):
+            raise ValueError("v_sizes entries must be >= 1; got {}.".format(v_sizes_list))
+        self.v_sizes = v_sizes_list
+        self.total_feature_dim = sum(v_sizes_list)
+        offsets = [0]
+        for s in v_sizes_list:
+            offsets.append(offsets[-1] + s)
+        self.var_slices = [slice(offsets[i], offsets[i + 1]) for i in range(num_variables)]
+        self.is_high_dim = any(s > 1 for s in v_sizes_list)
 
         self.num_variables = num_variables
         self.latent_dim = latent_dim
@@ -721,7 +750,20 @@ class PAGModel(nn.Module):
 
         self.variable_embedding = nn.Embedding(num_variables, embed_dim)
         self.token_type_embedding = nn.Embedding(2, embed_dim)
-        self.value_embeddings = nn.ModuleList([nn.Embedding(2, embed_dim) for _ in range(num_variables)])
+        # Per-variable value encoder. For scalar variables (v_size==1) we keep
+        # the historical Embedding(2, E) for binary values so dim=1 weights
+        # match exactly. For high-dim variables (v_size==d>1) we use
+        # Linear(d, E) on the float bit-vector -- equivalent function class to
+        # summed per-coord embeddings but with d*E + E parameters instead of
+        # 2*d*E, and it lets the model learn per-coord weights (which carry
+        # information in the CTM regime).
+        encoders = []
+        for s in v_sizes_list:
+            if s == 1:
+                encoders.append(nn.Embedding(2, embed_dim))
+            else:
+                encoders.append(nn.Linear(s, embed_dim))
+        self.value_embeddings = nn.ModuleList(encoders)
         self.latent_embedders = nn.ModuleList([
             SimpleMLP(latent_dim, embed_dim, latent_mlp_hidden_dim, num_layers=latent_mlp_layers)
             for _ in range(num_variables)
@@ -757,9 +799,9 @@ class PAGModel(nn.Module):
                 nn.LayerNorm(embed_dim),
                 nn.Linear(embed_dim, head_hidden_dim),
                 nn.GELU(),
-                nn.Linear(head_hidden_dim, 1),
+                nn.Linear(head_hidden_dim, s),
             )
-            for _ in range(num_variables)
+            for s in v_sizes_list
         ])
 
     @staticmethod
@@ -785,9 +827,16 @@ class PAGModel(nn.Module):
 
     def _embed_values(self, values, mc_samples):
         value_tokens = []
-        for idx, embedding in enumerate(self.value_embeddings):
-            cur_value = values[:, idx].long()
-            cur_embed = embedding(cur_value).unsqueeze(1).expand(-1, mc_samples, -1)
+        for idx, encoder in enumerate(self.value_embeddings):
+            slice_v = self.var_slices[idx]
+            cur_value = values[:, slice_v]
+            if isinstance(encoder, nn.Embedding):
+                # v_size==1: scalar binary input. Reproduce the historical
+                # `values[:, idx].long()` shape (B,) for embedding lookup.
+                cur_embed = encoder(cur_value.long().squeeze(-1))
+            else:
+                cur_embed = encoder(cur_value.float())
+            cur_embed = cur_embed.unsqueeze(1).expand(-1, mc_samples, -1)
             value_tokens.append(cur_embed.unsqueeze(2))
         return T.cat(value_tokens, dim=2)
 
@@ -805,10 +854,14 @@ class PAGModel(nn.Module):
         return tokens + variable_embed + token_type_embed
 
     def _compute_logits_from_u_tokens(self, u_tokens):
+        # Each head outputs (B, M, v_size[idx]). Concatenated along the
+        # trailing axis the result has shape (B, M, total_feature_dim),
+        # which for dim=1 is identical to the historical (B, M, N) layout
+        # (the previous squeeze/unsqueeze pair was a no-op on size-1 axes).
         logits = []
         for idx, head in enumerate(self.output_heads):
-            cur_logits = head(u_tokens[:, :, idx, :]).squeeze(-1)
-            logits.append(cur_logits.unsqueeze(-1))
+            cur_logits = head(u_tokens[:, :, idx, :])
+            logits.append(cur_logits)
         return T.cat(logits, dim=-1)
 
     def forward(self, values, latents):
@@ -843,6 +896,11 @@ class PAGModel(nn.Module):
     @T.no_grad()
     def normalized_state_distribution(self, mc_samples, device):
         """Enumerate all 2^d binary assignments and return normalized probabilities."""
+        if self.is_high_dim:
+            raise NotImplementedError(
+                "normalized_state_distribution: exact 2^N enumeration is not"
+                " supported when any variable has v_size > 1 (got v_sizes={}).".format(
+                    self.v_sizes))
         d = self.num_variables
         bit_values = T.tensor([0.0, 1.0], device=device)
         assignments = T.cartesian_prod(*([bit_values] * d)).reshape(-1, d)
@@ -861,6 +919,12 @@ class PAGModel(nn.Module):
 
     def compute_query_log_prob(self, do_values, query_values, mc_samples, device=None):
         """Compute ``log P(query | do(...))`` by exact enumeration of free variables."""
+        if self.is_high_dim:
+            raise NotImplementedError(
+                "compute_query_log_prob: exact enumeration over free variables is"
+                " not supported when any variable has v_size > 1 (got v_sizes={})."
+                " A hybrid (enum scalars, MC high-dim) path will land in a later"
+                " step.".format(self.v_sizes))
         if device is None:
             device = next(self.parameters()).device
 
@@ -952,20 +1016,35 @@ class PAGModel(nn.Module):
         return order
 
     def sample_interventional(self, sample_count, do_values, device):
-        """Ancestral sampling with do-variables clamped to fixed values."""
-        latents = self.sample_latents(sample_count, 1, device=device)
-        values = T.zeros((sample_count, self.num_variables), device=device)
+        """Ancestral sampling with do-variables clamped to fixed values.
 
-        for idx, val in do_values.items():
-            values[:, idx] = val
+        ``do_values`` keys are variable indices; values are scalar (for v_size==1
+        variables) or 1-D length-d tensors / iterables (for v_size==d variables).
+        """
+        latents = self.sample_latents(sample_count, 1, device=device)
+        values = T.zeros((sample_count, self.total_feature_dim), device=device)
+
+        for var_idx, val in do_values.items():
+            slice_v = self.var_slices[var_idx]
+            v_size = self.v_sizes[var_idx]
+            val_t = T.as_tensor(val, dtype=values.dtype, device=device)
+            if v_size == 1:
+                values[:, slice_v] = float(val_t.reshape(-1)[0])
+            else:
+                if val_t.numel() != v_size:
+                    raise ValueError(
+                        "do_values[{}] has {} elements, expected v_size={}.".format(
+                            var_idx, val_t.numel(), v_size))
+                values[:, slice_v] = val_t.reshape(1, v_size).expand(sample_count, -1)
 
         update_order = self._build_confidence_order()
-        for coord in update_order:
-            if coord in do_values:
+        for var_idx in update_order:
+            if var_idx in do_values:
                 continue
             logits = self.forward(values, latents).squeeze(1)
-            coord_logits = logits[:, coord:coord + 1]
-            values[:, coord] = self._sample_from_logits(coord_logits).squeeze(1)
+            slice_v = self.var_slices[var_idx]
+            var_logits = logits[:, slice_v]
+            values[:, slice_v] = self._sample_from_logits(var_logits)
 
         return values
 
@@ -975,7 +1054,9 @@ class PAGModel(nn.Module):
         Used for validation: produces samples from ``P(V)`` (no
         intervention) so the empirical table can be compared to the
         ground-truth observational distribution. ``depth`` must equal
-        ``num_variables``.
+        ``num_variables``. Returns a (sample_count, total_feature_dim)
+        tensor; for dim=1 graphs total_feature_dim == num_variables and
+        the layout is identical to the historical scalar-binary one.
         """
         if depth != self.num_variables:
             raise ValueError(
@@ -983,17 +1064,18 @@ class PAGModel(nn.Module):
                     self.num_variables, self.graph))
 
         latents = self.sample_latents(sample_count, 1, device=device)
-        values = T.zeros((sample_count, self.num_variables), device=device)
+        values = T.zeros((sample_count, self.total_feature_dim), device=device)
 
         update_order = self._build_confidence_order()
         if len(update_order) != depth:
             raise ValueError(
                 "Sampling order must contain exactly {} variables.".format(depth))
 
-        for coord in update_order:
+        for var_idx in update_order:
             logits = self.forward(values, latents).squeeze(1)
-            coord_logits = logits[:, coord:coord + 1]
-            values[:, coord] = self._sample_from_logits(coord_logits).squeeze(1)
+            slice_v = self.var_slices[var_idx]
+            var_logits = logits[:, slice_v]
+            values[:, slice_v] = self._sample_from_logits(var_logits)
 
         return values
 

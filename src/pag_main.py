@@ -39,8 +39,14 @@ def parse_args():
     parser.add_argument('--load-paper-bound-dataset', action='store_true', default=False,
                         help=("load the dataset matching --graph, --synthetic-rows, "
                               "--paper-bound-dataset-dim, and --trial from dat/paper_bound_datasets"))
-    parser.add_argument('--paper-bound-dataset-dim', type=int, default=1,
-                        help="dim component used to match dat/paper_bound_datasets folder names")
+    parser.add_argument('--paper-bound-dataset-dim', type=int, default=None,
+                        help=("dim component used to match dat/paper_bound_datasets folder names."
+                              " Defaults to --dim when unset."))
+    parser.add_argument('--dim', type=int, default=1,
+                        help=("per-variable feature dimension d. Variables X and Y stay scalar"
+                              " (binary treatment / outcome); every other variable is treated as a"
+                              " d-coordinate binary vector. d=1 reproduces the historical scalar-binary"
+                              " behavior. d>1 currently requires --struct-grad reinforce."))
     parser.add_argument('--paper-bound-dataset-root', default=None,
                         help="optional root directory for pre-generated paper-bound datasets")
     parser.add_argument('--num-vars', type=int, default=3, help="number of variables for synthetic data")
@@ -421,10 +427,22 @@ def _parse_named_var_val_pairs(spec):
     return result
 
 
+def _v_sizes_from_dim(graph_name, dim):
+    """Convention: X and Y stay scalar (1), every other variable is d-dim.
+
+    Mirrors the convention used to generate the high-dim datasets shipped
+    in dat/high-dim/ (square's W is also d-dim, even though the legacy
+    data.py:271 path treated W as scalar).
+    """
+    cfg = get_graph_config(graph_name)
+    return {v: 1 if v in {'X', 'Y'} else int(dim) for v in cfg.variable_names}
+
+
 def build_hyperparams(args):
     return {
         'batch-size': args.batch_size,
         'graph': args.graph,
+        'v-sizes': _v_sizes_from_dim(args.graph, args.dim),
         'lr': args.lr,
         'post-freeze-lr': args.post_freeze_lr,
         'post-freeze-plateau-factor': args.post_freeze_plateau_factor,
@@ -637,6 +655,17 @@ def load_dataset(args, trial_idx):
             "--validation-depth {} does not match graph '{}' which has {} variables.".format(
                 args.validation_depth, args.graph, graph_config.num_variables))
 
+    # --paper-bound-dataset-dim defaults to --dim. If both are set explicitly
+    # they must agree -- otherwise the model would be built with one feature
+    # layout and the data would be loaded for another.
+    if args.paper_bound_dataset_dim is None:
+        args.paper_bound_dataset_dim = int(args.dim)
+    elif int(args.paper_bound_dataset_dim) != int(args.dim):
+        raise ValueError(
+            "--paper-bound-dataset-dim={} disagrees with --dim={}; either"
+            " omit one or set both to the same value.".format(
+                args.paper_bound_dataset_dim, args.dim))
+
     if args.load_paper_bound_dataset:
         if args.data_path is not None:
             raise ValueError("--load-paper-bound-dataset cannot be combined with --data-path.")
@@ -848,7 +877,14 @@ def _run_single_direction(args, direction, train_data, val_data, variable_names,
         hyperparams=hyperparams,
     )
 
-    monitor = 'val_sample_kl' if val_data is not None else 'train_loss'
+    # At high-dim the val_sample_kl / val_*_exact_kl metrics are intentionally
+    # not logged (the empirical-table paths are gated on is_high_dim), so the
+    # default monitor 'val_sample_kl' would cause ModelCheckpoint to crash on
+    # epoch end. Fall back to train_nll, which is always logged.
+    if args.dim > 1:
+        monitor = 'train_nll'
+    else:
+        monitor = 'val_sample_kl' if val_data is not None else 'train_loss'
     trainer, checkpoint, post_freeze_exact_checkpoint = make_trainer(
         output_dir=sub_dir,
         monitor=monitor,
@@ -862,7 +898,10 @@ def _run_single_direction(args, direction, train_data, val_data, variable_names,
 
     print("=== Trial {} rerun {} direction={} ({}/{}) ===".format(
         trial_idx, rerun_idx, direction, trial_position + 1, total_trials * args.rerun))
-    print("Ground truth probability table:\n{}".format(ground_truth_prob_table.to_string(index=False)))
+    if ground_truth_prob_table is not None:
+        print("Ground truth probability table:\n{}".format(ground_truth_prob_table.to_string(index=False)))
+    else:
+        print("Ground truth probability table: skipped (high-dim run, dim={}).".format(args.dim))
 
     trainer.fit(model)
 
@@ -1018,7 +1057,13 @@ def run_trial(args, trial_idx, rerun_idx, trial_position, total_trials):
     # stochastically distinct while the underlying data stays fixed per trial.
     pl.seed_everything(run_seed)
     train_data, val_data = split_binary_table(data, val_fraction=args.val_frac, seed=run_seed)
-    ground_truth_prob_table = binary_table_probability_table(data, variable_names)
+    # At high-dim the table is keyed on per-coord column names (X, Y,
+    # Z_0, ..., Z_{d-1}) so it can hold a (samples, total_feature_dim)
+    # binary tensor. The same v_sizes is later passed when the validation
+    # path turns model samples into a comparable empirical table.
+    v_sizes_for_data = _v_sizes_from_dim(args.graph, args.dim)
+    ground_truth_prob_table = binary_table_probability_table(
+        data, variable_names, v_sizes=v_sizes_for_data)
 
     os.makedirs(output_dir, exist_ok=True)
     T.save({
