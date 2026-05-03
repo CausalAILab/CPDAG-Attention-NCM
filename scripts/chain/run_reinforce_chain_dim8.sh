@@ -87,7 +87,7 @@ args=(
   --freeze-dag-window 5 --freeze-dag-adj-tol 1e-3
   --freeze-dag-edge-confidence 0.8 --freeze-dag-order-confidence 0.8
   --freeze-dag-penalty-threshold 1e-4 --freeze-dag-max-epochs 600
-  --freeze-dag-nll-slack 0.11
+  --freeze-dag-nll-slack 0.06
   --query-for-freeze
   --post-freeze-max-epochs 50
 
