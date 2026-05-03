@@ -18,6 +18,7 @@ EXP_NAME="${EXP_NAME:-reinforce_chain_dim8}"
 TRIAL="${TRIAL:-5}"               # default to a 5-trial sweep (0..4)
 RERUN="${RERUN:-3}"               # 3 reruns per trial
 QUERY_DIRECTION="${QUERY_DIRECTION:-both}"  # 'maximize', 'minimize', or 'both'
+AR_HEAD="${AR_HEAD:-0}"           # set to 1 to enable MADE-style AR head on Z
 GPU="${GPU:-3}"
 CAP_MEM="${CAP_MEM:-10}"          # 10% of 2015 GB ≈ 200 GB
 CAP_CORES="${CAP_CORES:-0-29}"    # 30 CPU cores (5 cores per dataloader worker + main + REINFORCE overhead)
@@ -102,6 +103,11 @@ args=(
 
   --dag-constraint dagma --gpu "${GPU}"
 )
+
+# Optionally enable the MADE-style AR head on high-dim variables.
+if [[ "${AR_HEAD}" == "1" ]]; then
+  args+=( --ar-head )
+fi
 
 mkdir -p logs
 LOG_FILE="logs/${EXP_NAME}.log"
