@@ -25,9 +25,12 @@ from src.pag.data import binary_table_probability_table
 BASELINE = {
     'param_count': 75466,
     'param_sum': 370.9414314031601,
-    'forward_sum': -3.231444835662842,
+    # forward_sum and nll changed when chain GraphConfig was corrected to use
+    # the X--Z--Y skeleton (Z is the mediator) -- the previous values
+    # corresponded to the (incorrect) X--Y--Z skeleton.
+    'forward_sum': -4.893251419067383,
     'logits_shape': (32, 8, 3),
-    'nll_fixed_latents': 2.0855631828308105,
+    'nll_fixed_latents': 2.085343360900879,
 }
 
 

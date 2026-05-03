@@ -169,6 +169,22 @@ def parse_args():
                               " mid->p2) is pinned to p=0, making the soft"
                               " --lambda-collider penalty redundant for the"
                               " required-collider portion."))
+    parser.add_argument('--ar-head', action='store_true', default=False,
+                        help=("use a MADE-style autoregressive output head for"
+                              " variables with v_size > 1. Each coord k of a"
+                              " high-dim variable conditions on coords < k via a"
+                              " small per-coord MLP, so the joint over the"
+                              " variable's d coords given (latent, parents) is no"
+                              " longer constrained to be independent Bernoulli."
+                              " Scalar variables (v_size==1) keep the existing"
+                              " Linear head and dim=1 behavior is unchanged."))
+    parser.add_argument('--map-edge-threshold', type=float, default=0.0,
+                        help=("MAP-decode soft-prob threshold: an edge enters the"
+                              " MAP DAG iff its soft probability is strictly greater"
+                              " than this value (subject to the topological-order"
+                              " constraint). Default 0 -- every edge with nonzero soft"
+                              " prob ends up in the MAP DAG (no threshold). Pass a"
+                              " positive value (e.g. 0.1) to apply a stricter cutoff."))
     parser.add_argument('--lambda-dag', type=float, default=3,
                         help="coefficient for the DAG penalty")
     parser.add_argument('--lambda-l1', type=float, default=0.0,
@@ -184,6 +200,26 @@ def parse_args():
                         help="'maximize' or 'minimize' P(query|do(...)), or 'both' to run two models and merge results")
     parser.add_argument('--query-mc-samples', type=int, default=1000,
                         help="MC samples for query loss (defaults to --mc-sample-size if unset)")
+    parser.add_argument('--query-loss-mode', default='auto',
+                        choices=['auto', 'enum', 'sampled', 'is'],
+                        help=("Estimator for log P(query | do(...)). 'enum' enumerates"
+                              " every free-variable bit (exact, no Jensen bias; only"
+                              " feasible for small free-coord counts). 'sampled' draws"
+                              " --query-sampled-n ancestral rollouts and takes the log"
+                              " of the empirical query frequency (low bias even at"
+                              " barley scale, non-differentiable). 'is' is the legacy"
+                              " uniform-IS hybrid (Jensen-biased on the log scale)."
+                              " 'auto' picks 'enum' when 2^free_total_coord <="
+                              " --query-enum-cap, else 'sampled'."))
+    parser.add_argument('--query-sampled-n', type=int, default=1024,
+                        help=("Number of ancestral rollouts when --query-loss-mode is"
+                              " 'sampled' (or 'auto' falls back to it)."))
+    parser.add_argument('--query-enum-cap', type=int, default=512,
+                        help=("'auto' picks 'enum' iff 2^free_total_coord <= this cap;"
+                              " else falls back to 'sampled'. Default 512 = up to 9"
+                              " free coords (chain dim=8 has 8 -> enum)."))
+    parser.add_argument('--query-is-samples', type=int, default=64,
+                        help=("Number of uniform-IS samples for the legacy 'is' mode."))
     parser.add_argument('--query-grad-route', default='edge-logits-only',
                         choices=['all', 'edge-logits-only'],
                         help=("'edge-logits-only' (A1) restricts the query gradient to mask_module.edge_logits"
@@ -467,11 +503,17 @@ def build_hyperparams(args):
         'adjacency-normalization': args.adjacency_normalization,
         'gate-floor': args.gate_floor,
         'edge-pair-mode': args.edge_pair_mode,
+        'ar-head': args.ar_head,
+        'map-edge-threshold': args.map_edge_threshold,
         'lambda-dag': args.lambda_dag,
         'lambda-l1': args.lambda_l1,
         'lambda-collider': args.lambda_collider,
         'query-direction': args.query_direction,
         'query-mc-samples': args.query_mc_samples,
+        'query-loss-mode': args.query_loss_mode,
+        'query-sampled-n': args.query_sampled_n,
+        'query-enum-cap': args.query_enum_cap,
+        'query-is-samples': args.query_is_samples,
         'query-grad-route': args.query_grad_route,
         'query-lam-init': args.query_lam_init,
         'query-lam-lr': args.query_lam_lr,

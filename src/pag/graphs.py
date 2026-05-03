@@ -308,10 +308,22 @@ class GraphConfig:
 GRAPH_CONFIGS = {
     'chain': GraphConfig(
         name='chain',
+        # Skeleton: X -- Z -- Y  (Z is the mediator). The shipped paper-bound
+        # chain dataset was generated with this topology -- in particular the
+        # data dict has direct dependence X-Z and Z-Y but only the
+        # mediated dependence between X and Y. The previous configuration had
+        # Y as the mediator (allowed edges X<->Y and Y<->Z), which silently
+        # mis-labelled which variable was the middle node when loading the
+        # dataset. See the metadata's bound-treatment=X / bound-outcome=Y
+        # plus the chain_ground_truth_bounds.json (P(Y|X) != P(Y|do(X))).
         variable_names=['X', 'Y', 'Z'],
-        allowed_edges=[('X', 'Y'), ('Y', 'X'), ('Y', 'Z'), ('Z', 'Y')],
-        fixed_dag_edges=[('X', 'Y'), ('Y', 'Z')],
-        collider_patterns=[('X', 'Y', 'Z')],
+        allowed_edges=[('X', 'Z'), ('Z', 'X'), ('Y', 'Z'), ('Z', 'Y')],
+        # Plausible orientation that gives X -> Z -> Y (a member of the MEC);
+        # used by mask_structure='fixed'. Not used by REINFORCE.
+        fixed_dag_edges=[('X', 'Z'), ('Z', 'Y')],
+        # Forbidden v-structure: X -> Z <- Y (would break the chain MEC since
+        # the data has no marginal X _||_ Y independence pattern).
+        collider_patterns=[('X', 'Z', 'Y')],
         bound_kind='conditional',
     ),
     'backdoor': GraphConfig(
