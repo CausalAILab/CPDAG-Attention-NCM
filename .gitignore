@@ -141,5 +141,10 @@ logs/
 *.tgz
 *.tar.gz
 
-# Large paper datasets — fetch separately, not tracked in git
-dat/paper_bound_datasets/
+# Subdir symlinks pointing at external data store (so `dat/cg/*.cg` stays
+# tracked but the big data folders don't bloat the repo). Trailing slash
+# omitted so the pattern also matches symlinks (which git classifies as
+# files).
+dat/paper_bound_datasets
+dat/barley
+dat/high-dim

@@ -63,6 +63,7 @@ class LearnableDAGAttentionMask(nn.Module):
         gate_floor=0.05,
         dag_constraint_normalize=False,
         edge_pair_mode="independent",
+        parent_adj_mode=False,
     ):
         super().__init__()
         self.graph_config = get_graph_config(graph)
@@ -192,6 +193,21 @@ class LearnableDAGAttentionMask(nn.Module):
         hard_mask = T.where(allow, T.zeros_like(hard_mask), hard_mask)
         self.register_buffer('hard_mask', hard_mask)
 
+        # --parent-adj: dispatch to a constrained sampler (parent-set
+        # categorical + Plackett-Luce over the intervention component).
+        # Most other code paths short-circuit here; see _sample_hard_adjacency
+        # _parent_adj for the sampling logic.
+        self.parent_adj_mode = bool(parent_adj_mode)
+        if self.parent_adj_mode:
+            if self.graph_config.parent_adj_config is None:
+                raise ValueError(
+                    "parent_adj_mode=True requires graph '{}' to declare a"
+                    " parent_adj_config.".format(graph))
+            if self.mask_structure != "learnable":
+                raise ValueError(
+                    "parent_adj_mode is only meaningful when mask_structure="
+                    "'learnable'; got '{}'.".format(self.mask_structure))
+
         # Source -> target adjacency over observed variables. Storage uses
         # the convention adjacency[src, dst] = edge weight from src to dst.
         if self.mask_structure == "fixed":
@@ -210,6 +226,10 @@ class LearnableDAGAttentionMask(nn.Module):
             # values so the initial distribution over the N! orders is
             # near-uniform but not symmetric.
             self.order_logits = nn.Parameter(init_edge_logit_std * T.randn(n))
+
+        if self.parent_adj_mode:
+            self._init_parent_adj_state(init_edge_logit_std)
+
         self.register_buffer('frozen_adjacency', T.zeros(n, n))
         self.register_buffer('has_frozen_adjacency', T.tensor(False, dtype=T.bool))
         # Override adjacency for REINFORCE-based sampling. When non-None,
@@ -233,6 +253,51 @@ class LearnableDAGAttentionMask(nn.Module):
         if self._override_adjacency is not None:
             return True
         return False
+
+    def _init_parent_adj_state(self, init_std):
+        """One-time setup for parent_adj_mode: precompute edge indices,
+        component layout, and allocate the constrained sampler's learnable
+        parameters (parent-set categorical + intervention-component Plackett-Luce)."""
+        pa = self.graph_config.parent_adj_config
+        gc = self.graph_config
+        edge_to_idx = {edge: k for k, edge in enumerate(gc.allowed_edges)}
+
+        # 1. Indices of always-present edges.
+        self._pa_always_present_indices = tuple(sorted(
+            edge_to_idx[(s, d)] for (s, d) in pa.always_present_edges))
+
+        # 2. Intervention pair indices: for each unordered (a, b), store
+        # both directed edge indices so the sampler can flip a single bit
+        # to choose a->b or b->a.
+        intervention = []
+        for (a, b) in pa.intervention_pairs:
+            k_ab = edge_to_idx[(a, b)]
+            k_ba = edge_to_idx[(b, a)]
+            intervention.append((a, b, k_ab, k_ba))
+        self._pa_intervention_pair_indices = tuple(intervention)
+
+        # 3. Intervention component members (uppercase names + global var indices).
+        comp_names = sorted(pa.intervention_component, key=lambda v: gc.name_to_idx(v))
+        self._pa_component_var_names = tuple(comp_names)
+        self._pa_component_var_indices = tuple(gc.name_to_idx(v) for v in comp_names)
+        self._pa_component_pos_of = {v: i for i, v in enumerate(comp_names)}
+        self._pa_intervened_position_in_component = self._pa_component_pos_of[pa.intervened_var]
+        self._pa_intervened_var_idx = gc.name_to_idx(pa.intervened_var)
+
+        # 4. Candidates as positions within the component.
+        self._pa_candidates_component_positions = tuple(
+            tuple(self._pa_component_pos_of[v] for v in cand)
+            for cand in pa.parent_set_candidates
+        )
+
+        # 5. Learnable parameters: candidate Categorical + per-component-member
+        # Plackett-Luce scores. Init small random so the initial categorical
+        # is near-uniform.
+        n_cand = len(self._pa_candidates_component_positions)
+        n_comp = len(self._pa_component_var_indices)
+        scale = float(init_std) if init_std > 0 else 0.1
+        self.candidate_logits = nn.Parameter(scale * T.randn(n_cand))
+        self.intervention_order_logits = nn.Parameter(scale * T.randn(n_comp))
 
     def edge_probs(self, detach=False):
         """Per-edge presence probability vector ``p_k`` over allowed edges.
@@ -273,6 +338,29 @@ class LearnableDAGAttentionMask(nn.Module):
         ``detach=True`` returns a copy with no grad attached -- useful for
         the pipeline's confidence / MAP-decode helpers.
         """
+        if self.parent_adj_mode:
+            # Parent-adj: edge_logits are vestigial. The soft-penalty paths
+            # (DAG / L1 / collider) are short-circuited to zero in this
+            # mode, so this heuristic value is only used by attention gates
+            # and validation logging. Always-present edges contribute 1.0;
+            # intervention-pair edges contribute their MARGINAL presence
+            # probability under (candidate Categorical, P-L order), which
+            # reduces to 0.5 for the symmetric init -- precise marginals
+            # require summing over candidates and order positions, not
+            # worth computing here.
+            device = self.candidate_logits.device
+            probs = T.zeros(self.num_edges, device=device, dtype=T.float32)
+            if self._pa_always_present_indices:
+                idx = T.tensor(self._pa_always_present_indices,
+                               device=device, dtype=T.long)
+                probs = probs.index_put((idx,), T.ones(len(idx), device=device))
+            for _, _, k_ab, k_ba in self._pa_intervention_pair_indices:
+                probs = probs.clone()
+                probs[k_ab] = 0.5
+                probs[k_ba] = 0.5
+            if detach:
+                return probs.detach()
+            return probs
         logits = self.edge_logits.detach() if detach else self.edge_logits
         if self.edge_pair_mode == "independent":
             return T.sigmoid(logits)
@@ -407,6 +495,9 @@ class LearnableDAGAttentionMask(nn.Module):
             log_prob = adj.new_zeros(())
             return adj.detach(), log_prob, list(range(self.num_variables))
 
+        if self.parent_adj_mode:
+            return self._sample_hard_adjacency_parent_adj()
+
         perm, log_prob_perm = self._sample_topological_order()
         rank = [0] * self.num_variables
         for pos, node in enumerate(perm):
@@ -461,6 +552,133 @@ class LearnableDAGAttentionMask(nn.Module):
 
         log_prob_W = log_prob_perm + log_prob_edges
         return W_hard.detach(), log_prob_W, perm
+
+    def _sample_hard_adjacency_parent_adj(self):
+        """Constrained sampler for the --parent-adj mode.
+
+        Pipeline (per call):
+          1. Set every always-present edge to 1.
+          2. Sample one parent-set candidate from a Categorical over
+             ``self.candidate_logits``.
+          3. Sample a topological order over the intervention component
+             with the partial-order constraint
+               (chosen parents)  ->  intervened_var  ->  (other component members)
+             via constrained Plackett-Luce on ``self.intervention_order_logits``.
+          4. Orient each '--' intervention pair per the sampled order
+             (rank[a] < rank[b]  =>  a -> b).
+
+        Returns ``(W_hard, log_prob_W, perm)`` matching the standard
+        sampler's interface. ``perm`` is a length-N identity list (the
+        constrained sampler does not produce a global permutation -- the
+        non-intervention edges already define the rest of the structure).
+        ``log_prob_W = log_prob(candidate) + log_prob(constrained order)``,
+        with gradient to ``candidate_logits`` and
+        ``intervention_order_logits`` only. ``edge_logits`` and
+        ``order_logits`` get no gradient in this mode.
+        """
+        gc = self.graph_config
+        device = self.candidate_logits.device
+        n = self.num_variables
+        W = T.zeros((n, n), device=device, dtype=T.float32)
+
+        # 1. Always-present edges.
+        for k in self._pa_always_present_indices:
+            s, d = gc.allowed_edges[k]
+            W[gc.name_to_idx(s), gc.name_to_idx(d)] = 1.0
+
+        # 2. Sample parent-set candidate.
+        cand_dist = T.distributions.Categorical(logits=self.candidate_logits)
+        cand_idx_t = cand_dist.sample()
+        log_prob_cand = cand_dist.log_prob(cand_idx_t)
+        chosen_parent_positions = set(
+            self._pa_candidates_component_positions[int(cand_idx_t.item())])
+
+        # 3. Sample constrained Plackett-Luce order over the component.
+        # The partial order is derived per-edge from the intervention pairs:
+        #   * Each '--' edge incident to intervened_var with the other
+        #     endpoint in chosen_parents: that endpoint must precede
+        #     intervened_var (so the sampled direction is in -> intervened).
+        #   * Each '--' edge incident to intervened_var with the other
+        #     endpoint NOT in chosen_parents: that endpoint must follow
+        #     intervened_var (otherwise the candidate would not uniquely
+        #     determine intervened_var's parent set).
+        #   * '--' edges not touching intervened_var: no order constraint
+        #     from this rule. Their direction is whatever the sampled order
+        #     happens to give.
+        # Members of the component not touched by ANY constraint above are
+        # FREE to appear at any position in the order (including before the
+        # chosen parents).
+        n_comp = len(self._pa_component_var_indices)
+        intervened_pos = self._pa_intervened_position_in_component
+        non_chosen_connected = set()
+        for (a_name, b_name, _, _) in self._pa_intervention_pair_indices:
+            a_pos = self._pa_component_pos_of[a_name]
+            b_pos = self._pa_component_pos_of[b_name]
+            if a_pos == intervened_pos:
+                other = b_pos
+            elif b_pos == intervened_pos:
+                other = a_pos
+            else:
+                continue
+            if other not in chosen_parent_positions:
+                non_chosen_connected.add(other)
+
+        log_prob_order = self.intervention_order_logits.new_zeros(())
+        chosen_mask = T.zeros(n_comp, dtype=T.bool, device=device)
+        perm_positions = []
+
+        for _ in range(n_comp):
+            chosen_set = set(int(p) for p in T.nonzero(chosen_mask, as_tuple=False).flatten().tolist())
+            intervened_chosen = intervened_pos in chosen_set
+            all_parents_chosen = chosen_parent_positions.issubset(chosen_set)
+            eligible = set()
+            for p in range(n_comp):
+                if p in chosen_set:
+                    continue
+                if p == intervened_pos:
+                    # intervened_var: needs all chosen parents in first.
+                    if not all_parents_chosen:
+                        continue
+                elif p in non_chosen_connected:
+                    # Non-chosen, '--'-connected to intervened: needs
+                    # intervened in first (so the resulting edge points
+                    # OUT of intervened).
+                    if not intervened_chosen:
+                        continue
+                # Chosen parent / free position: always eligible.
+                eligible.add(p)
+            avail = T.zeros(n_comp, dtype=T.bool, device=device)
+            for p in eligible:
+                avail[p] = True
+            scores = self.intervention_order_logits.masked_fill(~avail, float('-inf'))
+            dist = T.distributions.Categorical(logits=scores)
+            choice = dist.sample()
+            log_prob_order = log_prob_order + dist.log_prob(choice)
+            perm_positions.append(int(choice.item()))
+            chosen_mask = chosen_mask.clone()
+            chosen_mask[int(choice.item())] = True
+
+        rank_pos = {p: i for i, p in enumerate(perm_positions)}
+
+        # 4. Orient intervention '--' edges per the sampled order.
+        comp_names = self._pa_component_var_names
+        for (a_name, b_name, _k_ab, _k_ba) in self._pa_intervention_pair_indices:
+            a_pos = self._pa_component_pos_of[a_name]
+            b_pos = self._pa_component_pos_of[b_name]
+            a_idx = gc.name_to_idx(a_name)
+            b_idx = gc.name_to_idx(b_name)
+            if rank_pos[a_pos] < rank_pos[b_pos]:
+                W[a_idx, b_idx] = 1.0
+            else:
+                W[b_idx, a_idx] = 1.0
+
+        log_prob_W = log_prob_cand + log_prob_order
+        # Identity perm: the global topological order of barley is fixed
+        # by the always-present edges (a subset of the GT DAG); only the
+        # local intervention component orientations are sampled. Callers
+        # that consume `perm` (logging only, currently) get the trivial
+        # default.
+        return W.detach(), log_prob_W, list(range(n))
 
     def project_adjacency_to_order(self, adjacency, order):
         """Zero out every adjacency entry whose source is *after* its target."""
@@ -543,7 +761,7 @@ class LearnableDAGAttentionMask(nn.Module):
         return self.get_observed_adjacency().transpose(0, 1)
 
     def dag_penalty(self):
-        if self._uses_hard_observed_adjacency():
+        if self._uses_hard_observed_adjacency() or self.parent_adj_mode:
             return T.zeros((), device=self.hard_mask.device, dtype=T.float32)
         adjacency = self.get_observed_adjacency()
         gram = adjacency * adjacency
@@ -566,7 +784,7 @@ class LearnableDAGAttentionMask(nn.Module):
         return penalty
 
     def l1_penalty(self):
-        if self._uses_hard_observed_adjacency():
+        if self._uses_hard_observed_adjacency() or self.parent_adj_mode:
             return T.zeros((), device=self.hard_mask.device, dtype=T.float32)
         return self.get_raw_observed_adjacency().abs().sum()
 
@@ -584,7 +802,7 @@ class LearnableDAGAttentionMask(nn.Module):
         Graphs that declare neither kind of pattern (e.g. backdoor) get an
         identically-zero penalty.
         """
-        if self._uses_hard_observed_adjacency():
+        if self._uses_hard_observed_adjacency() or self.parent_adj_mode:
             return T.zeros((), device=self.hard_mask.device, dtype=T.float32)
         forbidden = self.graph_config.collider_index_patterns()
         required = self.graph_config.required_collider_index_patterns()
@@ -696,6 +914,7 @@ class PAGModel(nn.Module):
         residual=True,
         dag_constraint_normalize=False,
         edge_pair_mode="independent",
+        parent_adj_mode=False,
     ):
         super().__init__()
         self.graph_config = get_graph_config(graph)
@@ -706,6 +925,7 @@ class PAGModel(nn.Module):
                 "graph '{}' expects {} variables, got num_variables={}.".format(
                     graph, self.graph_config.num_variables, num_variables))
 
+        self.parent_adj_mode = bool(parent_adj_mode)
         self.num_variables = num_variables
         self.latent_dim = latent_dim
         self.embed_dim = embed_dim
@@ -739,6 +959,7 @@ class PAGModel(nn.Module):
             gate_floor=gate_floor,
             dag_constraint_normalize=dag_constraint_normalize,
             edge_pair_mode=edge_pair_mode,
+            parent_adj_mode=self.parent_adj_mode,
         )
 
         self.blocks = nn.ModuleList([

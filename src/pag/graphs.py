@@ -49,7 +49,267 @@ Conventions
   collider_penalty term adds ``(1 - adj[p1, mid] * adj[p2, mid])`` per
   triple, pushing the model to include the collider.
 """
+import os
+import re
+
 import torch as T
+
+
+def _cg_dir():
+    """Resolve dat/cg/ relative to this source file (works regardless of cwd)."""
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'dat', 'cg'))
+
+
+def read_equiv_cg(path):
+    """Parse a ``_equiv.cg`` file with directed (``->``) and undirected (``--``) edges.
+
+    Returns ``(nodes, directed_edges, undirected_edges)`` where edges are
+    lists of (src, dst) name tuples. Undirected edges are returned as
+    declared in the file (no canonical ordering); callers that want a
+    deterministic ordering should sort each pair.
+    """
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            "equiv graph file not found: {}".format(path))
+    nodes = []
+    directed = []
+    undirected = []
+    mode = None
+    with open(path) as fh:
+        for lineno, raw in enumerate(fh, 1):
+            line = raw.strip()
+            if not line:
+                continue
+            m = re.match(r'<([A-Z]+)>', line)
+            if m:
+                mode = m.group(1)
+                continue
+            if mode == 'NODES':
+                if not line.isidentifier():
+                    raise ValueError(
+                        "{}:{}: invalid node identifier {!r}".format(path, lineno, line))
+                nodes.append(line)
+            elif mode == 'EDGES':
+                if '<->' in line:
+                    raise ValueError(
+                        "{}:{}: bidirected edge '<->' not supported in equiv files;"
+                        " use '--' for undirected.".format(path, lineno))
+                if '->' in line:
+                    a, b = (s.strip() for s in line.split('->', 1))
+                    directed.append((a, b))
+                elif '--' in line:
+                    a, b = (s.strip() for s in line.split('--', 1))
+                    undirected.append((a, b))
+                else:
+                    raise ValueError(
+                        "{}:{}: edge line is neither '->' nor '--': {!r}".format(
+                            path, lineno, line))
+            else:
+                raise ValueError(
+                    "{}:{}: line outside <NODES> or <EDGES> section: {!r}".format(
+                        path, lineno, line))
+    return nodes, directed, undirected
+
+
+def _read_dag_cg(path):
+    """Light-weight reader for ``{graph}.cg`` files (directed edges only).
+
+    Mirrors src.ds.causal_graph.CausalGraph.read but returns plain tuples so
+    we can use it inside this module without dragging the full CausalGraph
+    object into the import graph (and so that bidirected edges, which equiv
+    barley.cg never contains, raise a clear error here too).
+    """
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            "ground-truth graph file not found: {}".format(path))
+    nodes = []
+    directed = []
+    mode = None
+    with open(path) as fh:
+        for lineno, raw in enumerate(fh, 1):
+            line = raw.strip()
+            if not line:
+                continue
+            m = re.match(r'<([A-Z]+)>', line)
+            if m:
+                mode = m.group(1)
+                continue
+            if mode == 'NODES':
+                nodes.append(line)
+            elif mode == 'EDGES':
+                if '->' in line and '<->' not in line:
+                    a, b = (s.strip() for s in line.split('->', 1))
+                    directed.append((a, b))
+                else:
+                    raise ValueError(
+                        "{}:{}: only '->' edges expected here, got {!r}".format(
+                            path, lineno, line))
+    return nodes, directed
+
+
+class ParentAdjConfig:
+    """Per-graph metadata for the ``--parent-adj`` mask sampler.
+
+    Computed once at GraphConfig construction time from a ``_equiv.cg``
+    file. Captures (a) which edges are deterministically present, (b) which
+    are sampled with the parent-set + ordering scheme, and (c) the
+    candidate parent sets for the intervened variable.
+
+    Fields (all variable refs are uppercase):
+      always_present_edges
+        list of (src_name, dst_name) directed edges that must be in any
+        sampled adjacency. Includes every '->' edge from the equiv file
+        plus every '--' edge in a connected component that does NOT
+        contain ``intervened_var`` (those are oriented per ``ground_truth``
+        from ``{graph}.cg``).
+      intervention_pairs
+        list of (u_name, v_name) UNORDERED pairs (u < v lex) whose
+        direction is sampled. These come from '--' edges inside the
+        connected component containing ``intervened_var``.
+      intervention_component
+        frozenset of variable names in the component containing
+        ``intervened_var``.
+      intervened_var
+        the variable to be intervened on (e.g. 'sort' for barley).
+      parent_set_candidates
+        tuple of tuples; each inner tuple is one candidate parent set
+        for ``intervened_var``. The sampler will pick one candidate per
+        step and force its members to precede ``intervened_var`` in the
+        sampled topological order.
+    """
+
+    def __init__(self, always_present_edges, intervention_pairs,
+                 intervention_component, intervened_var,
+                 parent_set_candidates):
+        self.always_present_edges = tuple(
+            (str(s).upper(), str(d).upper()) for (s, d) in always_present_edges)
+        self.intervention_pairs = tuple(
+            (str(a).upper(), str(b).upper()) for (a, b) in intervention_pairs)
+        self.intervention_component = frozenset(
+            str(v).upper() for v in intervention_component)
+        self.intervened_var = str(intervened_var).upper()
+        if self.intervened_var not in self.intervention_component:
+            raise ValueError(
+                "intervened_var {!r} not in intervention_component {}".format(
+                    self.intervened_var, sorted(self.intervention_component)))
+        self.parent_set_candidates = tuple(
+            tuple(str(v).upper() for v in cand) for cand in parent_set_candidates)
+        for cand in self.parent_set_candidates:
+            for v in cand:
+                if v not in self.intervention_component:
+                    raise ValueError(
+                        "parent-set candidate variable {!r} not in"
+                        " intervention component {}".format(
+                            v, sorted(self.intervention_component)))
+                if v == self.intervened_var:
+                    raise ValueError(
+                        "intervened_var {!r} cannot also be a parent-set candidate".format(v))
+
+
+def _connected_components(nodes, edges):
+    """Plain undirected connected components on ``nodes`` over ``edges`` (unordered pairs)."""
+    parent = {v: v for v in nodes}
+
+    def find(v):
+        while parent[v] != v:
+            parent[v] = parent[parent[v]]
+            v = parent[v]
+        return v
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    for a, b in edges:
+        union(a, b)
+    groups = {}
+    for v in nodes:
+        groups.setdefault(find(v), []).append(v)
+    return list(groups.values())
+
+
+def build_parent_adj_config(graph_name, intervened_var, parent_set_candidates,
+                            cg_dir=None):
+    """Compute a :class:`ParentAdjConfig` for ``graph_name``.
+
+    Reads ``{graph_name}_equiv.cg`` (must exist) and ``{graph_name}.cg``
+    (must exist; supplies ground-truth orientations for non-intervention
+    '--' edges).
+    """
+    base = cg_dir if cg_dir is not None else _cg_dir()
+    equiv_path = os.path.join(base, "{}_equiv.cg".format(graph_name))
+    gt_path = os.path.join(base, "{}.cg".format(graph_name))
+
+    eq_nodes, eq_directed, eq_undirected = read_equiv_cg(equiv_path)
+    gt_nodes, gt_directed = _read_dag_cg(gt_path)
+
+    if eq_nodes != gt_nodes:
+        raise ValueError(
+            "{}: node lists differ between {} and {}.".format(
+                graph_name, equiv_path, gt_path))
+
+    # Build a lookup: for each unordered pair {u, v} declared as '--' in
+    # equiv, find the orientation in the GT DAG.
+    gt_dir_set = set(gt_directed)
+    intervened = str(intervened_var).upper()
+    eq_undirected_norm = [
+        (str(a).upper(), str(b).upper()) for (a, b) in eq_undirected]
+    nodes_upper = [str(n).upper() for n in eq_nodes]
+    if intervened not in nodes_upper:
+        raise ValueError(
+            "intervened_var {!r} not present in graph '{}' nodes".format(
+                intervened, graph_name))
+
+    # Connected components on the '--'-only undirected subgraph.
+    components = _connected_components(nodes_upper, [
+        (a, b) for (a, b) in eq_undirected_norm])
+    intervention_component = next(
+        (comp for comp in components if intervened in comp), None)
+    if intervention_component is None:
+        # Singleton -- intervened var has no '--' edges. Still a valid
+        # configuration; the intervention component is just {intervened}.
+        intervention_component = [intervened]
+    intervention_set = set(intervention_component)
+
+    intervention_pairs = []
+    non_intervention_oriented = []  # (src, dst) per GT
+    for (a, b) in eq_undirected_norm:
+        if a in intervention_set and b in intervention_set:
+            # Sampled. Canonicalize unordered.
+            intervention_pairs.append(tuple(sorted((a, b))))
+            continue
+        # Outside intervention component: orient per GT.
+        a_up = str(a).upper()
+        b_up = str(b).upper()
+        # GT edges in equiv file may be lowercase like the file itself; normalize.
+        # gt_dir_set entries are case-sensitive matches against gt_nodes.
+        # We compare case-insensitively by re-normalising both sides.
+        gt_dir_upper = {(str(s).upper(), str(d).upper()) for (s, d) in gt_directed}
+        if (a_up, b_up) in gt_dir_upper:
+            non_intervention_oriented.append((a_up, b_up))
+        elif (b_up, a_up) in gt_dir_upper:
+            non_intervention_oriented.append((b_up, a_up))
+        else:
+            raise ValueError(
+                "{}: undirected edge {{{}, {}}} declared in equiv has no"
+                " corresponding directed edge in the GT DAG.".format(
+                    graph_name, a, b))
+
+    # Always-present edges = every '->' from equiv + every non-intervention
+    # '--' edge oriented per GT. Both directions of intervention '--' edges
+    # are SAMPLED (not in always_present_edges).
+    always_present_edges = [
+        (str(s).upper(), str(d).upper()) for (s, d) in eq_directed]
+    always_present_edges += non_intervention_oriented
+
+    return ParentAdjConfig(
+        always_present_edges=always_present_edges,
+        intervention_pairs=intervention_pairs,
+        intervention_component=intervention_component,
+        intervened_var=intervened,
+        parent_set_candidates=parent_set_candidates,
+    )
 
 
 class GraphConfig:
@@ -65,6 +325,7 @@ class GraphConfig:
         adjustment_variable=None,
         adjustment_variables=None,
         include_marginal_in_bounds=False,
+        parent_adj_config=None,
     ):
         self.name = str(name)
         self.variable_names = [str(v).upper() for v in variable_names]
@@ -148,6 +409,43 @@ class GraphConfig:
             raise ValueError(
                 "bound_kind='multi_backdoor_adjustment' requires at least two"
                 " adjustment entries; got {}.".format(adj_list))
+
+        # Optional metadata for the --parent-adj mask sampler. None means
+        # the graph is sampled with the standard learnable-edges machinery
+        # over self.allowed_edges.
+        self.parent_adj_config = parent_adj_config
+        if parent_adj_config is not None:
+            # Sanity check the references are all in this graph's variable list.
+            unknown_in_pa = []
+            for (s, d) in parent_adj_config.always_present_edges:
+                if s not in self._name_to_idx:
+                    unknown_in_pa.append(s)
+                if d not in self._name_to_idx:
+                    unknown_in_pa.append(d)
+            for (a, b) in parent_adj_config.intervention_pairs:
+                if a not in self._name_to_idx:
+                    unknown_in_pa.append(a)
+                if b not in self._name_to_idx:
+                    unknown_in_pa.append(b)
+            if parent_adj_config.intervened_var not in self._name_to_idx:
+                unknown_in_pa.append(parent_adj_config.intervened_var)
+            if unknown_in_pa:
+                raise ValueError(
+                    "parent_adj_config references unknown variables: {}".format(
+                        sorted(set(unknown_in_pa))))
+            # Every always_present edge must appear in allowed_edges; every
+            # intervention pair must have BOTH directions in allowed_edges
+            # (so the sampler has logits for either orientation).
+            allowed_set = set(self.allowed_edges)
+            for edge in parent_adj_config.always_present_edges:
+                if edge not in allowed_set:
+                    raise ValueError(
+                        "parent_adj.always_present_edges {} not in allowed_edges".format(edge))
+            for (a, b) in parent_adj_config.intervention_pairs:
+                if (a, b) not in allowed_set or (b, a) not in allowed_set:
+                    raise ValueError(
+                        "parent_adj.intervention_pair {{{}, {}}} requires BOTH"
+                        " directions in allowed_edges".format(a, b))
 
     def _normalize_edge(self, edge):
         src, dst = edge
@@ -364,6 +662,13 @@ GRAPH_CONFIGS = {
         # sum_w P(Y|X,w)P(w). Lower/upper = min/max over these three.
         adjustment_variables=['Z', 'W'],
     ),
+    # 'barley' is special: too large to learn unaided. Adjacency sampling
+    # is constrained by --parent-adj using barley_equiv.cg + barley.cg
+    # (see ParentAdjConfig). It has no entry under the standard sampler;
+    # using --graph barley without --parent-adj will be rejected at the
+    # pipeline boundary in stage 5.
+    # The allowed_edges list is built programmatically below.
+
     'four_clique': GraphConfig(
         name='four_clique',
         variable_names=['X', 'Y', 'Z', 'W'],
@@ -397,6 +702,67 @@ GRAPH_CONFIGS = {
         include_marginal_in_bounds=True,
     ),
 }
+
+
+def _build_barley_graph_config():
+    """Build the barley GraphConfig by parsing dat/cg/barley[_equiv].cg.
+
+    Done lazily-ish (at module import time, but after the rest of
+    GRAPH_CONFIGS is populated, so a missing cg file does not block imports
+    of unrelated graphs). The resulting entry is registered into
+    GRAPH_CONFIGS.
+    """
+    base = _cg_dir()
+    equiv_path = os.path.join(base, "barley_equiv.cg")
+    gt_path = os.path.join(base, "barley.cg")
+    if not (os.path.isfile(equiv_path) and os.path.isfile(gt_path)):
+        # Not an error at import time -- get_graph_config('barley') will
+        # raise its own clear error when actually requested.
+        return None
+
+    eq_nodes, eq_directed, eq_undirected = read_equiv_cg(equiv_path)
+    parent_adj = build_parent_adj_config(
+        graph_name='barley',
+        intervened_var='sort',
+        parent_set_candidates=[('sorttkv',), ('srtsize',), ('srtprot',)],
+        cg_dir=base,
+    )
+
+    # allowed_edges = every '->' from equiv (always present)
+    #               + GT-oriented '--' edges in non-intervention components
+    #                 (always present)
+    #               + BOTH directions of '--' edges in the intervention
+    #                 component (sampled with the parent-adj XOR rule).
+    allowed = list(parent_adj.always_present_edges)
+    for (a, b) in parent_adj.intervention_pairs:
+        allowed.append((a, b))
+        allowed.append((b, a))
+
+    # fixed_dag_edges: a single plausible orientation that is consistent
+    # with the GT DAG. Used when mask_structure='fixed'. Just the GT.
+    gt_nodes, gt_directed = _read_dag_cg(gt_path)
+    fixed = [(str(s).upper(), str(d).upper()) for (s, d) in gt_directed]
+    # Drop fixed edges that aren't in allowed_edges (defensive: GT may
+    # contain edges that were not declared in equiv at all -- shouldn't
+    # happen for barley but cheap to enforce).
+    allowed_set = set(allowed)
+    fixed = [e for e in fixed if e in allowed_set]
+
+    return GraphConfig(
+        name='barley',
+        variable_names=eq_nodes,
+        allowed_edges=allowed,
+        fixed_dag_edges=fixed,
+        # Bound semantics for barley match the metadata shipped with the
+        # high-dim trial folders: do(sort) -> protein, conditional bound.
+        bound_kind='conditional',
+        parent_adj_config=parent_adj,
+    )
+
+
+_barley_cfg = _build_barley_graph_config()
+if _barley_cfg is not None:
+    GRAPH_CONFIGS['barley'] = _barley_cfg
 
 
 def is_supported_graph(name):
