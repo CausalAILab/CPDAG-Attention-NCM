@@ -39,8 +39,14 @@ def parse_args():
     parser.add_argument('--load-paper-bound-dataset', action='store_true', default=False,
                         help=("load the dataset matching --graph, --synthetic-rows, "
                               "--paper-bound-dataset-dim, and --trial from dat/paper_bound_datasets"))
-    parser.add_argument('--paper-bound-dataset-dim', type=int, default=1,
-                        help="dim component used to match dat/paper_bound_datasets folder names")
+    parser.add_argument('--paper-bound-dataset-dim', type=int, default=None,
+                        help=("dim component used to match dat/paper_bound_datasets folder names."
+                              " Defaults to --dim when unset."))
+    parser.add_argument('--dim', type=int, default=1,
+                        help=("per-variable feature dimension d. Variables X and Y stay scalar"
+                              " (binary treatment / outcome); every other variable is treated as a"
+                              " d-coordinate binary vector. d=1 reproduces the historical scalar-binary"
+                              " behavior. d>1 currently requires --struct-grad reinforce."))
     parser.add_argument('--paper-bound-dataset-root', default=None,
                         help="optional root directory for pre-generated paper-bound datasets")
     parser.add_argument('--num-vars', type=int, default=3, help="number of variables for synthetic data")
@@ -163,6 +169,22 @@ def parse_args():
                               " mid->p2) is pinned to p=0, making the soft"
                               " --lambda-collider penalty redundant for the"
                               " required-collider portion."))
+    parser.add_argument('--ar-head', action='store_true', default=False,
+                        help=("use a MADE-style autoregressive output head for"
+                              " variables with v_size > 1. Each coord k of a"
+                              " high-dim variable conditions on coords < k via a"
+                              " small per-coord MLP, so the joint over the"
+                              " variable's d coords given (latent, parents) is no"
+                              " longer constrained to be independent Bernoulli."
+                              " Scalar variables (v_size==1) keep the existing"
+                              " Linear head and dim=1 behavior is unchanged."))
+    parser.add_argument('--map-edge-threshold', type=float, default=0.0,
+                        help=("MAP-decode soft-prob threshold: an edge enters the"
+                              " MAP DAG iff its soft probability is strictly greater"
+                              " than this value (subject to the topological-order"
+                              " constraint). Default 0 -- every edge with nonzero soft"
+                              " prob ends up in the MAP DAG (no threshold). Pass a"
+                              " positive value (e.g. 0.1) to apply a stricter cutoff."))
     parser.add_argument('--lambda-dag', type=float, default=3,
                         help="coefficient for the DAG penalty")
     parser.add_argument('--lambda-l1', type=float, default=0.0,
@@ -178,6 +200,26 @@ def parse_args():
                         help="'maximize' or 'minimize' P(query|do(...)), or 'both' to run two models and merge results")
     parser.add_argument('--query-mc-samples', type=int, default=1000,
                         help="MC samples for query loss (defaults to --mc-sample-size if unset)")
+    parser.add_argument('--query-loss-mode', default='auto',
+                        choices=['auto', 'enum', 'sampled', 'is'],
+                        help=("Estimator for log P(query | do(...)). 'enum' enumerates"
+                              " every free-variable bit (exact, no Jensen bias; only"
+                              " feasible for small free-coord counts). 'sampled' draws"
+                              " --query-sampled-n ancestral rollouts and takes the log"
+                              " of the empirical query frequency (low bias even at"
+                              " barley scale, non-differentiable). 'is' is the legacy"
+                              " uniform-IS hybrid (Jensen-biased on the log scale)."
+                              " 'auto' picks 'enum' when 2^free_total_coord <="
+                              " --query-enum-cap, else 'sampled'."))
+    parser.add_argument('--query-sampled-n', type=int, default=1024,
+                        help=("Number of ancestral rollouts when --query-loss-mode is"
+                              " 'sampled' (or 'auto' falls back to it)."))
+    parser.add_argument('--query-enum-cap', type=int, default=512,
+                        help=("'auto' picks 'enum' iff 2^free_total_coord <= this cap;"
+                              " else falls back to 'sampled'. Default 512 = up to 9"
+                              " free coords (chain dim=8 has 8 -> enum)."))
+    parser.add_argument('--query-is-samples', type=int, default=64,
+                        help=("Number of uniform-IS samples for the legacy 'is' mode."))
     parser.add_argument('--query-grad-route', default='edge-logits-only',
                         choices=['all', 'edge-logits-only'],
                         help=("'edge-logits-only' (A1) restricts the query gradient to mask_module.edge_logits"
@@ -421,10 +463,22 @@ def _parse_named_var_val_pairs(spec):
     return result
 
 
+def _v_sizes_from_dim(graph_name, dim):
+    """Convention: X and Y stay scalar (1), every other variable is d-dim.
+
+    Mirrors the convention used to generate the high-dim datasets shipped
+    in dat/high-dim/ (square's W is also d-dim, even though the legacy
+    data.py:271 path treated W as scalar).
+    """
+    cfg = get_graph_config(graph_name)
+    return {v: 1 if v in {'X', 'Y'} else int(dim) for v in cfg.variable_names}
+
+
 def build_hyperparams(args):
     return {
         'batch-size': args.batch_size,
         'graph': args.graph,
+        'v-sizes': _v_sizes_from_dim(args.graph, args.dim),
         'lr': args.lr,
         'post-freeze-lr': args.post_freeze_lr,
         'post-freeze-plateau-factor': args.post_freeze_plateau_factor,
@@ -449,11 +503,17 @@ def build_hyperparams(args):
         'adjacency-normalization': args.adjacency_normalization,
         'gate-floor': args.gate_floor,
         'edge-pair-mode': args.edge_pair_mode,
+        'ar-head': args.ar_head,
+        'map-edge-threshold': args.map_edge_threshold,
         'lambda-dag': args.lambda_dag,
         'lambda-l1': args.lambda_l1,
         'lambda-collider': args.lambda_collider,
         'query-direction': args.query_direction,
         'query-mc-samples': args.query_mc_samples,
+        'query-loss-mode': args.query_loss_mode,
+        'query-sampled-n': args.query_sampled_n,
+        'query-enum-cap': args.query_enum_cap,
+        'query-is-samples': args.query_is_samples,
         'query-grad-route': args.query_grad_route,
         'query-lam-init': args.query_lam_init,
         'query-lam-lr': args.query_lam_lr,
@@ -636,6 +696,17 @@ def load_dataset(args, trial_idx):
         raise ValueError(
             "--validation-depth {} does not match graph '{}' which has {} variables.".format(
                 args.validation_depth, args.graph, graph_config.num_variables))
+
+    # --paper-bound-dataset-dim defaults to --dim. If both are set explicitly
+    # they must agree -- otherwise the model would be built with one feature
+    # layout and the data would be loaded for another.
+    if args.paper_bound_dataset_dim is None:
+        args.paper_bound_dataset_dim = int(args.dim)
+    elif int(args.paper_bound_dataset_dim) != int(args.dim):
+        raise ValueError(
+            "--paper-bound-dataset-dim={} disagrees with --dim={}; either"
+            " omit one or set both to the same value.".format(
+                args.paper_bound_dataset_dim, args.dim))
 
     if args.load_paper_bound_dataset:
         if args.data_path is not None:
@@ -848,7 +919,14 @@ def _run_single_direction(args, direction, train_data, val_data, variable_names,
         hyperparams=hyperparams,
     )
 
-    monitor = 'val_sample_kl' if val_data is not None else 'train_loss'
+    # At high-dim the val_sample_kl / val_*_exact_kl metrics are intentionally
+    # not logged (the empirical-table paths are gated on is_high_dim), so the
+    # default monitor 'val_sample_kl' would cause ModelCheckpoint to crash on
+    # epoch end. Fall back to train_nll, which is always logged.
+    if args.dim > 1:
+        monitor = 'train_nll'
+    else:
+        monitor = 'val_sample_kl' if val_data is not None else 'train_loss'
     trainer, checkpoint, post_freeze_exact_checkpoint = make_trainer(
         output_dir=sub_dir,
         monitor=monitor,
@@ -862,7 +940,10 @@ def _run_single_direction(args, direction, train_data, val_data, variable_names,
 
     print("=== Trial {} rerun {} direction={} ({}/{}) ===".format(
         trial_idx, rerun_idx, direction, trial_position + 1, total_trials * args.rerun))
-    print("Ground truth probability table:\n{}".format(ground_truth_prob_table.to_string(index=False)))
+    if ground_truth_prob_table is not None:
+        print("Ground truth probability table:\n{}".format(ground_truth_prob_table.to_string(index=False)))
+    else:
+        print("Ground truth probability table: skipped (high-dim run, dim={}).".format(args.dim))
 
     trainer.fit(model)
 
@@ -1018,7 +1099,13 @@ def run_trial(args, trial_idx, rerun_idx, trial_position, total_trials):
     # stochastically distinct while the underlying data stays fixed per trial.
     pl.seed_everything(run_seed)
     train_data, val_data = split_binary_table(data, val_fraction=args.val_frac, seed=run_seed)
-    ground_truth_prob_table = binary_table_probability_table(data, variable_names)
+    # At high-dim the table is keyed on per-coord column names (X, Y,
+    # Z_0, ..., Z_{d-1}) so it can hold a (samples, total_feature_dim)
+    # binary tensor. The same v_sizes is later passed when the validation
+    # path turns model samples into a comparable empirical table.
+    v_sizes_for_data = _v_sizes_from_dim(args.graph, args.dim)
+    ground_truth_prob_table = binary_table_probability_table(
+        data, variable_names, v_sizes=v_sizes_for_data)
 
     os.makedirs(output_dir, exist_ok=True)
     T.save({

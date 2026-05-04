@@ -1,8 +1,8 @@
 <NODES>
-Z
 X
 Y
+Z
 
 <EDGES>
-X -> Y
-Y -> Z
+X -> Z
+Z -> Y

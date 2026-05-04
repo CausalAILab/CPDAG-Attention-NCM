@@ -461,28 +461,88 @@ def split_binary_table(data, val_fraction=0.1, seed=0):
     return data[train_idx], data[val_idx]
 
 
-def binary_table_probability_table(data, columns):
+def expand_columns_for_v_sizes(columns, v_sizes):
+    """Expand variable-level column names into per-coordinate names.
+
+    For variables with ``v_size==1`` the name is unchanged; for variables
+    with ``v_size==d>1`` the name expands to ``<name>_0, ..., <name>_{d-1}``.
+    Used so a (samples, total_feature_dim) binary tensor can be turned into
+    a pandas DataFrame whose column count matches the tensor width.
+
+    ``v_sizes`` may be a dict ``{name: int}`` (looked up by ``columns``) or
+    an iterable aligned with ``columns``.
+    """
+    if isinstance(v_sizes, dict):
+        sizes = [int(v_sizes[c]) for c in columns]
+    else:
+        sizes = [int(s) for s in v_sizes]
+        if len(sizes) != len(columns):
+            raise ValueError(
+                "v_sizes length {} does not match columns length {}.".format(
+                    len(sizes), len(columns)))
+    out = []
+    for name, s in zip(columns, sizes):
+        if s == 1:
+            out.append(str(name))
+        else:
+            out.extend(["{}_{}".format(name, k) for k in range(s)])
+    return out
+
+
+def binary_table_probability_table(data, columns, v_sizes=None):
     tensor = _to_binary_tensor(data).cpu()
     _validate_binary_tensor(tensor)
 
-    df = pd.DataFrame(tensor.numpy(), columns=[str(col) for col in columns])
+    if v_sizes is not None:
+        df_columns = expand_columns_for_v_sizes(columns, v_sizes)
+    else:
+        df_columns = [str(col) for col in columns]
+    if len(df_columns) != tensor.shape[1]:
+        raise ValueError(
+            "data has {} columns, expected {} (columns={}, v_sizes={}).".format(
+                tensor.shape[1], len(df_columns), columns, v_sizes))
+    df = pd.DataFrame(tensor.numpy(), columns=df_columns)
     return (df.groupby(list(df.columns))
             .apply(lambda x: len(x) / len(df))
             .rename('P(V)').reset_index()
             [[*df.columns, 'P(V)']])
 
 
-def empirical_entropy(data, columns):
+def empirical_entropy(data, columns=None):
     """Shannon entropy (in nats) of the empirical joint distribution.
 
-    H = -sum_v p_hat(v) * log p_hat(v), where p_hat(v) = count(v) / N.
+    H = -sum_v p_hat(v) * log p_hat(v), where p_hat(v) = count(v) / N
+    over the joint binary state of all columns of ``data``. Works for any
+    column count -- including the high-dim case where ``data.shape[1]`` is
+    ``sum(v_sizes)`` and the variable-name list is shorter than the column
+    count, which the pandas-based path can't handle.
 
     For any normalized model, NLL >= H (Gibbs inequality), so H is the
     theoretical lower bound on per-row NLL. Useful as a data-derived
     reference value for the NLL constraint target in the dual ascent.
+
+    The ``columns`` argument is accepted for backward-compatible call sites
+    but unused: H is computed directly from the binary tensor.
     """
-    table = binary_table_probability_table(data, columns)
-    p = table['P(V)'].to_numpy()
+    del columns  # unused; kept for backward-compatible signature
+    tensor = _to_binary_tensor(data).cpu()
+    _validate_binary_tensor(tensor)
+    n_cols = tensor.shape[1]
+    if n_cols > 30:
+        # 2^30 = ~1B entries in bincount would OOM. Fall back to dict-based
+        # counting over the rows that actually appear in the sample.
+        rows = tensor.long().tolist()
+        counts = {}
+        for row in rows:
+            key = tuple(row)
+            counts[key] = counts.get(key, 0) + 1
+        total = float(sum(counts.values()))
+        p = np.array([c / total for c in counts.values()], dtype=np.float64)
+    else:
+        weights = T.tensor([1 << (n_cols - 1 - i) for i in range(n_cols)], dtype=T.long)
+        sample_ids = (tensor.long() * weights).sum(dim=1)
+        counts = T.bincount(sample_ids, minlength=(1 << n_cols)).double()
+        p = (counts / counts.sum()).numpy()
     p = p[p > 0]
     return float(-(p * np.log(p)).sum())
 

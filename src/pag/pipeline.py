@@ -43,10 +43,27 @@ class PAGPipeline(pl.LightningModule):
         # graph config declares.
         self.graph_config = get_graph_config(self.graph)
         expected_n = self.graph_config.num_variables
-        if train_data.shape[1] != expected_n:
+
+        # Per-variable feature dimensions. Accepts a dict {var_name: int}
+        # via hyperparams['v-sizes']. None defaults to all-1s, preserving
+        # the historical scalar-binary layout.
+        v_sizes_hp = hyperparams.get('v-sizes', None)
+        if v_sizes_hp is None:
+            self.v_sizes = {v: 1 for v in self.graph_config.variable_names}
+        else:
+            missing = [v for v in self.graph_config.variable_names if v not in v_sizes_hp]
+            if missing:
+                raise ValueError(
+                    "v-sizes missing entries for variables: {}".format(missing))
+            self.v_sizes = {v: int(v_sizes_hp[v]) for v in self.graph_config.variable_names}
+        if any(s < 1 for s in self.v_sizes.values()):
+            raise ValueError("v-sizes entries must be >= 1; got {}.".format(self.v_sizes))
+        self.total_feature_dim = sum(self.v_sizes.values())
+        self.is_high_dim = any(s > 1 for s in self.v_sizes.values())
+        if train_data.shape[1] != self.total_feature_dim:
             raise ValueError(
-                "The PAG pipeline for graph '{}' requires exactly {} variables, got {}.".format(
-                    self.graph, expected_n, train_data.shape[1]))
+                "Pipeline for graph '{}' expects total feature dim {} (v-sizes={}), got {} columns.".format(
+                    self.graph, self.total_feature_dim, self.v_sizes, train_data.shape[1]))
 
         normalized_names = [str(name).upper() for name in self.variable_names]
         if normalized_names != list(self.graph_config.variable_names):
@@ -74,6 +91,14 @@ class PAGPipeline(pl.LightningModule):
         self.validation_exact_mc_samples = hyperparams.get('validation-exact-mc-samples', 4096)
         self.validation_depth = hyperparams.get('validation-depth', 3)
         self.print_prob_table_every = hyperparams.get('print-prob-table-every', 1)
+        # MAP-decode threshold: an edge is included in the MAP DAG iff its
+        # soft probability strictly exceeds this value. Default 0 ("no
+        # threshold" -- every edge with nonzero soft prob ends up in the
+        # MAP DAG, subject to the topological-order constraint). Pass a
+        # positive value (e.g. 0.1) to apply a stricter cutoff.
+        self.map_edge_threshold = float(hyperparams.get('map-edge-threshold', 0.0))
+        if self.map_edge_threshold < 0:
+            raise ValueError("map-edge-threshold must be >= 0.")
         self.lambda_dag = hyperparams.get('lambda-dag', 1.0)
         self.lambda_l1 = hyperparams.get('lambda-l1', 1e-3)
         self.lambda_collider = hyperparams.get('lambda-collider', 0.0)
@@ -81,6 +106,18 @@ class PAGPipeline(pl.LightningModule):
         self.query_target_values = hyperparams.get('query-target-values', None)
         self.query_direction = hyperparams.get('query-direction', 'maximize')
         self.query_mc_samples = hyperparams.get('query-mc-samples', None)
+        # --- query log-prob estimator ---
+        # See PAGModel.compute_query_log_prob for details. 'auto' picks
+        # 'enum' when the free-coord grid is small (default cap 512), else
+        # 'sampled'. 'is' is the legacy uniform-IS path (Jensen-biased on
+        # log scale).
+        self.query_loss_mode = hyperparams.get('query-loss-mode', 'auto')
+        if self.query_loss_mode not in ('auto', 'enum', 'sampled', 'is'):
+            raise ValueError(
+                "query-loss-mode must be 'auto'/'enum'/'sampled'/'is'.")
+        self.query_sampled_n = int(hyperparams.get('query-sampled-n', 1024))
+        self.query_enum_cap = int(hyperparams.get('query-enum-cap', 512))
+        self.query_is_samples = int(hyperparams.get('query-is-samples', 64))
         # --- A1: gradient routing for the query signal (phased) ---
         # 'all'                : query loss flows to every parameter.
         # 'edge-logits-only'   : pre-freeze, gradient is applied ONLY to
@@ -303,8 +340,16 @@ class PAGPipeline(pl.LightningModule):
         self._post_freeze_scheduler = None
         self._validation_events = []
 
+        if self.is_high_dim and self.struct_grad != 'reinforce':
+            raise NotImplementedError(
+                "v-sizes with any entry > 1 is currently only supported under"
+                " struct-grad='reinforce' (got struct-grad='{}'). The reparam"
+                " path requires differentiable categorical relaxation work that"
+                " has not landed yet.".format(self.struct_grad))
+
         self.model = PAGModel(
-            num_variables=train_data.shape[1],
+            num_variables=expected_n,
+            v_sizes=self.v_sizes,
             graph=self.graph,
             mask_structure=hyperparams.get('mask-structure', 'learnable'),
             latent_dim=hyperparams.get('latent-dim', 8),
@@ -326,6 +371,7 @@ class PAGPipeline(pl.LightningModule):
             latent_prior=hyperparams.get('latent-prior', 'normal'),
             residual=hyperparams.get('residual', True),
             edge_pair_mode=hyperparams.get('edge-pair-mode', 'independent'),
+            ar_head=hyperparams.get('ar-head', False),
         )
         self.initial_adjacency = self.model.get_observed_adjacency().detach().cpu().clone()
 
@@ -344,7 +390,7 @@ class PAGPipeline(pl.LightningModule):
             if sentinel == 'none':
                 return None
             if sentinel == 'auto':
-                h = empirical_entropy(train_data, self.variable_names)
+                h = empirical_entropy(train_data)
                 target = h + float(self.nll_constraint_target_margin)
                 rank_zero_info(
                     "nll_constraint_target=auto: empirical_entropy={:.6f}"
@@ -485,12 +531,28 @@ class PAGPipeline(pl.LightningModule):
             self._zero_grad_of(edge_logits)
 
     def train_dataloader(self):
-        return DataLoader(BinaryTableDataset(self.train_data), batch_size=self.batch_size, shuffle=True, drop_last=False)
+        return DataLoader(
+            BinaryTableDataset(self.train_data),
+            batch_size=self.batch_size,
+            shuffle=True,
+            drop_last=False,
+            num_workers=4,
+            pin_memory=True,
+            persistent_workers=True,
+        )
 
     def val_dataloader(self):
         if self.val_data is None:
             return None
-        return DataLoader(BinaryTableDataset(self.val_data), batch_size=self.batch_size, shuffle=False, drop_last=False)
+        return DataLoader(
+            BinaryTableDataset(self.val_data),
+            batch_size=self.batch_size,
+            shuffle=False,
+            drop_last=False,
+            num_workers=4,
+            pin_memory=True,
+            persistent_workers=True,
+        )
 
     def _reset_optimizer_for_post_freeze_phase(self):
         if self._post_freeze_optimizer_reset:
@@ -585,15 +647,16 @@ class PAGPipeline(pl.LightningModule):
                 # plain sigmoid (same as the old code path for those).
                 edge_probs = mod.edge_probs(detach=True)
                 W = edge_probs.new_zeros(n, n)
+                threshold = self.map_edge_threshold
                 for k, src, dst in mod._EDGE_POSITIONS:
-                    if rank[src] < rank[dst] and float(edge_probs[k]) > 0.1:
+                    if rank[src] < rank[dst] and float(edge_probs[k]) > threshold:
                         W[src, dst] = 1.0
                 return W, perm
 
             order = self.model._build_confidence_order()
             soft = mod.get_raw_observed_adjacency().detach()
             projected = mod.project_adjacency_to_order(soft, order)
-            W = (projected > 0.1).float()
+            W = (projected > self.map_edge_threshold).float()
             return W, list(order)
 
     def _structure_confidence(self):
@@ -1327,6 +1390,10 @@ class PAGPipeline(pl.LightningModule):
             query_values=self.query_target_values,
             mc_samples=mc,
             device=self.device,
+            mode=self.query_loss_mode,
+            sampled_n=self.query_sampled_n,
+            enum_cap=self.query_enum_cap,
+            is_samples=self.query_is_samples,
         )
         return float(T.exp(log_p).cpu())
 
@@ -1411,6 +1478,10 @@ class PAGPipeline(pl.LightningModule):
             query_values=self.query_target_values,
             mc_samples=mc,
             device=self.device,
+            mode=self.query_loss_mode,
+            sampled_n=self.query_sampled_n,
+            enum_cap=self.query_enum_cap,
+            is_samples=self.query_is_samples,
         )
         sign = -1.0 if self.query_direction == 'maximize' else 1.0
         return sign * log_query_prob
@@ -1540,8 +1611,28 @@ class PAGPipeline(pl.LightningModule):
         self._lam_nll_reinforce = new
 
     def _collider_indicator(self, adjacency):
-        """1 if the sampled DAG has the collider X->Y<-Z, else 0. Detached."""
-        return (adjacency[0, 1] * adjacency[2, 1]).detach()
+        """Hard-DAG mirror of :meth:`MaskModule.collider_penalty`.
+
+        Counts collider violations under the sampled binary ``adjacency``:
+          * ``+ adj[p1, mid] * adj[p2, mid]`` per forbidden triple
+            (1 if the forbidden collider is realized).
+          * ``+ (1 - adj[p1, mid] * adj[p2, mid])`` per required triple
+            (1 if the required collider is missing).
+
+        Returns a detached scalar tensor on ``adjacency``'s device. Graphs
+        that declare no patterns (e.g. backdoor / four_clique) always
+        return 0, so the ``reinforce_collider_weight`` term drops out.
+        """
+        forbidden = self.graph_config.collider_index_patterns()
+        required = self.graph_config.required_collider_index_patterns()
+        if not forbidden and not required:
+            return adjacency.new_zeros(()).detach()
+        total = adjacency.new_zeros(())
+        for p1, mid, p2 in forbidden:
+            total = total + adjacency[p1, mid] * adjacency[p2, mid]
+        for p1, mid, p2 in required:
+            total = total + (1.0 - adjacency[p1, mid] * adjacency[p2, mid])
+        return total.detach()
 
     def _shared_step_reinforce(self, batch, stage):
         """REINFORCE branch of _shared_step.
@@ -1599,6 +1690,10 @@ class PAGPipeline(pl.LightningModule):
                     query_values=self.query_target_values,
                     mc_samples=mc,
                     device=self.device,
+                    mode=self.query_loss_mode,
+                    sampled_n=self.query_sampled_n,
+                    enum_cap=self.query_enum_cap,
+                    is_samples=self.query_is_samples,
                 )
             else:
                 log_query = T.zeros((), device=self.device)
@@ -1698,10 +1793,17 @@ class PAGPipeline(pl.LightningModule):
         self.log('reinforce_collider_flag', float(collider_flag), prog_bar=False, on_step=True, on_epoch=True)
         self.log('reinforce_order_entropy', float(order_entropy.detach()), prog_bar=False, on_step=True, on_epoch=True)
         self.log('reinforce_order_entropy_weight', float(order_entropy_weight), prog_bar=False, on_step=True, on_epoch=True)
-        self.log('reinforce_sampled_w_xy', float(W_hard[0, 1].cpu()), prog_bar=False, on_step=True, on_epoch=True)
-        self.log('reinforce_sampled_w_yx', float(W_hard[1, 0].cpu()), prog_bar=False, on_step=True, on_epoch=True)
-        self.log('reinforce_sampled_w_yz', float(W_hard[1, 2].cpu()), prog_bar=False, on_step=True, on_epoch=True)
-        self.log('reinforce_sampled_w_zy', float(W_hard[2, 1].cpu()), prog_bar=False, on_step=True, on_epoch=True)
+        # One {0,1}-valued log per allowed directed edge. Epoch-aggregated,
+        # this is the empirical sampling frequency of each edge under the
+        # current policy. Generalizes across graphs (chain/backdoor/square/
+        # four_clique/...) by iterating over graph_config.allowed_edges and
+        # reusing the same ``{src}_to_{dst}`` naming as the soft-edge logs.
+        for k, src, dst in self.graph_config.edge_position_tuples():
+            self.log(
+                'reinforce_sampled_w_{}'.format(self.graph_config.edge_log_name(k)),
+                float(W_hard[src, dst].cpu()),
+                prog_bar=False, on_step=True, on_epoch=True,
+            )
         self.log('dag_frozen', float(self.dag_frozen), prog_bar=False, on_step=False, on_epoch=True)
         self._log_adjacency(stage)
 
@@ -1992,7 +2094,8 @@ class PAGPipeline(pl.LightningModule):
             )
             self.trainer.should_stop = True
 
-        if self.ground_truth_prob_table is None or self.validation_sample_count <= 0:
+        if (self.ground_truth_prob_table is None
+                or self.validation_sample_count <= 0):
             if self._validation_events:
                 rank_zero_info(
                     "=== validation epoch {} summary ===\n{}".format(
@@ -2019,7 +2122,9 @@ class PAGPipeline(pl.LightningModule):
             depth=self.validation_depth,
             device=self.device,
         )
-        sampled_table = binary_table_probability_table(sampled, self.variable_names)
+        sampled_table = binary_table_probability_table(
+            sampled, self.variable_names,
+            v_sizes=self.v_sizes if self.is_high_dim else None)
         sampled_kl = probability_table_kl(self.ground_truth_prob_table, sampled_table)
         adjacency = self.model.get_observed_adjacency().detach().cpu()
 
@@ -2064,7 +2169,7 @@ class PAGPipeline(pl.LightningModule):
                      prog_bar=False, on_step=False, on_epoch=True)
             self.log('freeze_nll_ceiling', float(nll_ceiling_diag),
                      prog_bar=False, on_step=False, on_epoch=True)
-        if self.validation_exact_mc_samples > 0:
+        if self.validation_exact_mc_samples > 0 and not self.is_high_dim:
             exact_table, exact_total_mass = self._exact_probability_table()
             exact_kl = probability_table_kl(self.ground_truth_prob_table, exact_table)
             exact_cross_entropy = self._probability_table_cross_entropy(self.ground_truth_prob_table, exact_table)
@@ -2094,10 +2199,20 @@ class PAGPipeline(pl.LightningModule):
             val_query_loss = self._compute_query_monitor_loss()
         exact_query_prob = self._eval_model_query_prob()
         sampled_query_prob = self._sample_interventional_query_prob()
-        sampled_bounds = self._compute_query_bounds_from_table(sampled_table)
-        exact_bounds = None
-        if self.validation_exact_mc_samples > 0 and exact_table is not None:
-            exact_bounds = self._compute_query_bounds_from_table(exact_table)
+        # compute_query_bounds groups the empirical table by per-variable
+        # columns; at high-dim the table is keyed on per-coordinate names
+        # (X, Y, Z_0, ..., Z_{d-1}) and the formula isn't well-defined for
+        # a d-vector "Z" anyway. Skip the model-side bound diagnostic in
+        # that case -- the GT bound override from the dataset metadata is
+        # still logged separately.
+        if self.is_high_dim:
+            sampled_bounds = None
+            exact_bounds = None
+        else:
+            sampled_bounds = self._compute_query_bounds_from_table(sampled_table)
+            exact_bounds = None
+            if self.validation_exact_mc_samples > 0 and exact_table is not None:
+                exact_bounds = self._compute_query_bounds_from_table(exact_table)
 
         self.log('val_query_loss_monitor', val_query_loss,
                  prog_bar=False, on_step=False, on_epoch=True)
