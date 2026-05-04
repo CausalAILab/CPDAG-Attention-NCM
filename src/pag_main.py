@@ -49,6 +49,38 @@ def parse_args():
                               " behavior. d>1 currently requires --struct-grad reinforce."))
     parser.add_argument('--paper-bound-dataset-root', default=None,
                         help="optional root directory for pre-generated paper-bound datasets")
+    parser.add_argument('--load-checkpoint', default=None,
+                        help=("Path to a .ckpt file. If set, the model weights"
+                              " (CPDs + candidate_logits + edge_logits +"
+                              " everything in the state_dict) are loaded into"
+                              " the freshly-built model BEFORE trainer.fit()."
+                              " Trainer state (epoch counter, optimizer, LR"
+                              " scheduler) is NOT restored -- training restarts"
+                              " from epoch 0 with these as initial weights."
+                              " Useful for: skip pre-freeze and go directly to"
+                              " post-freeze with a previously-trained structure;"
+                              " warm-start a min-direction run from a max run;"
+                              " etc. Compare to Lightning's ckpt_path= which"
+                              " resumes the trainer state (not what we want here)."))
+    parser.add_argument('--check-val-every-n-epoch', type=int, default=1,
+                        help=("Run validation (and per-var-KL diagnostic /"
+                              " ModelCheckpoint / EarlyStopping evaluation)"
+                              " every N training epochs. Default 1 = every"
+                              " epoch. Increase (e.g. 5) on slow large graphs"
+                              " like barley to skip per-epoch val overhead."
+                              " Note: freeze-when-stable, lambda-dual updates,"
+                              " and sample-KL all live on the validation hook,"
+                              " so they also fire at this cadence."))
+    parser.add_argument('--log-every-n-steps', type=int, default=1,
+                        help=("Lightning trainer log_every_n_steps. Higher"
+                              " values reduce tensorboard write volume."))
+    parser.add_argument('--train-subsample', type=int, default=None,
+                        help=("Optional cap on training rows AFTER loading."
+                              " Truncates the loaded data to its first N rows"
+                              " (deterministic; no shuffle). Useful when the only"
+                              " on-disk dataset variant has more rows than the"
+                              " run needs (e.g. barley-multi ships 1M rows; cap"
+                              " to 100k for faster epochs)."))
     parser.add_argument('--num-vars', type=int, default=3, help="number of variables for synthetic data")
     parser.add_argument('--synthetic-seed', type=int, default=0, help="seed for synthetic data generation")
     parser.add_argument('--synthetic-c2-scale', type=float, default=1.0,
@@ -169,6 +201,19 @@ def parse_args():
                               " mid->p2) is pinned to p=0, making the soft"
                               " --lambda-collider penalty redundant for the"
                               " required-collider portion."))
+    parser.add_argument('--parent-adj', action='store_true', default=False,
+                        help=("Enable the parent-adjacency mask sampler. Requires the"
+                              " graph to declare a ParentAdjConfig (e.g. 'barley').  Per"
+                              " step:  for each intervention variable x in the graph's"
+                              " intervention_vars, a parent set Pa(x) is sampled from a"
+                              " learnable Categorical over the per-x candidate list; the"
+                              " orientations Pa(x) -> x and x -> non-Pa(x) neighbours"
+                              " are applied inside x's chain component, then Meek's rules"
+                              " close the PDAG, and Dor-Tarsi (lowest-index sink)"
+                              " fills any remaining undirected edges. Non-intervention"
+                              " components are pre-extended once at config build time."
+                              " The structural log-prob driving REINFORCE is the sum"
+                              " over x of log P(sampled Pa(x) | candidate_logits[x])."))
     parser.add_argument('--ar-head', action='store_true', default=False,
                         help=("use a MADE-style autoregressive output head for"
                               " variables with v_size > 1. Each coord k of a"
@@ -504,6 +549,7 @@ def build_hyperparams(args):
         'gate-floor': args.gate_floor,
         'edge-pair-mode': args.edge_pair_mode,
         'ar-head': args.ar_head,
+        'parent-adj': args.parent_adj,
         'map-edge-threshold': args.map_edge_threshold,
         'lambda-dag': args.lambda_dag,
         'lambda-l1': args.lambda_l1,
@@ -718,6 +764,13 @@ def load_dataset(args, trial_idx):
             dim=args.paper_bound_dataset_dim,
             root=args.paper_bound_dataset_root,
         )
+        if args.train_subsample is not None and args.train_subsample > 0:
+            cap = int(args.train_subsample)
+            if cap < data.shape[0]:
+                rank_zero_info(
+                    "[--train-subsample] truncating loaded data {} rows -> {} rows".format(
+                        data.shape[0], cap))
+                data = data[:cap]
         # Pull precomputed ground-truth bounds out of the dataset's metadata
         # so the pipeline does not have to re-estimate them from the joint.
         do_dict = _parse_named_var_val_pairs(args.query_do)
@@ -765,7 +818,8 @@ def load_dataset(args, trial_idx):
 
 
 def make_trainer(output_dir, monitor, max_epochs, patience, gpu, fast_dev_run,
-                 gradient_clip_val, gradient_clip_algorithm):
+                 gradient_clip_val, gradient_clip_algorithm,
+                 check_val_every_n_epoch=1, log_every_n_steps=1):
     class PostFreezeExactCheckpoint(pl.Callback):
         def __init__(self, dirpath, monitor='val_post_freeze_exact_kl', filename='best-post-freeze-exact.ckpt'):
             super().__init__()
@@ -875,7 +929,8 @@ def make_trainer(output_dir, monitor, max_epochs, patience, gpu, fast_dev_run,
         'callbacks': callbacks,
         'default_root_dir': output_dir,
         'logger': pl.loggers.TensorBoardLogger(os.path.join(output_dir, 'logs')),
-        'log_every_n_steps': 1,
+        'log_every_n_steps': int(log_every_n_steps),
+        'check_val_every_n_epoch': int(check_val_every_n_epoch),
         'max_epochs': max_epochs,
         'fast_dev_run': fast_dev_run,
     }
@@ -919,12 +974,17 @@ def _run_single_direction(args, direction, train_data, val_data, variable_names,
         hyperparams=hyperparams,
     )
 
-    # At high-dim the val_sample_kl / val_*_exact_kl metrics are intentionally
-    # not logged (the empirical-table paths are gated on is_high_dim), so the
-    # default monitor 'val_sample_kl' would cause ModelCheckpoint to crash on
-    # epoch end. Fall back to train_nll, which is always logged.
-    if args.dim > 1:
-        monitor = 'train_nll'
+    # Monitor for ModelCheckpoint / EarlyStopping:
+    #   * --parent-adj : NLL is the only meaningful selection metric (KL on
+    #                    a 2^N joint is meaningless; per-var marginal KL
+    #                    is logged as a diagnostic only). Use val_nll
+    #                    (lower-is-better).
+    #   * --dim > 1    : same -- empirical-joint KL paths are skipped at
+    #                    high-dim, so use val_nll.
+    #   * default      : val_sample_kl (or train_loss when val_data
+    #                    missing) -- the historical small-graph behavior.
+    if args.parent_adj or args.dim > 1:
+        monitor = 'val_nll' if val_data is not None else 'train_nll'
     else:
         monitor = 'val_sample_kl' if val_data is not None else 'train_loss'
     trainer, checkpoint, post_freeze_exact_checkpoint = make_trainer(
@@ -936,6 +996,8 @@ def _run_single_direction(args, direction, train_data, val_data, variable_names,
         fast_dev_run=args.fast_dev_run,
         gradient_clip_val=args.gradient_clip_val,
         gradient_clip_algorithm=args.gradient_clip_algorithm,
+        check_val_every_n_epoch=args.check_val_every_n_epoch,
+        log_every_n_steps=args.log_every_n_steps,
     )
 
     print("=== Trial {} rerun {} direction={} ({}/{}) ===".format(
@@ -944,6 +1006,40 @@ def _run_single_direction(args, direction, train_data, val_data, variable_names,
         print("Ground truth probability table:\n{}".format(ground_truth_prob_table.to_string(index=False)))
     else:
         print("Ground truth probability table: skipped (high-dim run, dim={}).".format(args.dim))
+
+    if args.load_checkpoint is not None:
+        load_path = os.path.abspath(args.load_checkpoint)
+        if not os.path.isfile(load_path):
+            raise FileNotFoundError(
+                "--load-checkpoint path does not exist: {}".format(load_path))
+        rank_zero_info("[--load-checkpoint] loading weights from: {}".format(load_path))
+        state = T.load(load_path, map_location='cpu', weights_only=False)
+        sd = state['state_dict'] if isinstance(state, dict) and 'state_dict' in state else state
+        # Filter to only keys whose shapes match the current model.
+        # PyTorch's strict=False ignores missing/unexpected keys but STILL
+        # raises on shape mismatch. We pre-filter so a different-arch
+        # checkpoint loads only the architecture-independent tensors
+        # (candidate_logits, edge_logits, hard masks) and leaves the
+        # rest at random init.
+        own_sd = model.state_dict()
+        compatible = {}
+        skipped_shape = []
+        for k, v in sd.items():
+            if k in own_sd and own_sd[k].shape == v.shape:
+                compatible[k] = v
+            elif k in own_sd:
+                skipped_shape.append((k, tuple(v.shape), tuple(own_sd[k].shape)))
+        missing, unexpected = model.load_state_dict(compatible, strict=False)
+        rank_zero_info(
+            "[--load-checkpoint] loaded {} / {} ckpt tensors;"
+            " {} shape-mismatched (kept random init);"
+            " {} missing in ckpt; {} unexpected".format(
+                len(compatible), len(sd), len(skipped_shape),
+                len(missing), len(unexpected)))
+        if skipped_shape:
+            preview = ", ".join("{} (ckpt {} vs model {})".format(*t)
+                                 for t in skipped_shape[:3])
+            rank_zero_info("[--load-checkpoint] sample shape-mismatch: {}".format(preview))
 
     trainer.fit(model)
 
@@ -1104,8 +1200,17 @@ def run_trial(args, trial_idx, rerun_idx, trial_position, total_trials):
     # binary tensor. The same v_sizes is later passed when the validation
     # path turns model samples into a comparable empirical table.
     v_sizes_for_data = _v_sizes_from_dim(args.graph, args.dim)
-    ground_truth_prob_table = binary_table_probability_table(
-        data, variable_names, v_sizes=v_sizes_for_data)
+    # Skip the empirical-joint table for large graphs (e.g. barley with 48
+    # binary vars -> 2^48 states) and for --parent-adj graphs, where the
+    # joint table is meaningless and validation switches to per-variable
+    # marginal KL instead. Threshold at 12 coords (4096 states) keeps it
+    # cheap at chain/backdoor/square/four_clique while skipping barley.
+    total_coords_for_data = sum(v_sizes_for_data.values())
+    if args.parent_adj or total_coords_for_data > 12:
+        ground_truth_prob_table = None
+    else:
+        ground_truth_prob_table = binary_table_probability_table(
+            data, variable_names, v_sizes=v_sizes_for_data)
 
     os.makedirs(output_dir, exist_ok=True)
     T.save({
@@ -1189,6 +1294,29 @@ def main():
     args = parse_args()
     if args.rerun < 1:
         raise ValueError("--rerun must be at least 1.")
+    # Deterministic data routing: barley uses the joint-intervention
+    # dataset shipped under dat/barley-multi (do={sort=0, saatid=0},
+    # outcome=protein=1). The barley GraphConfig declares both 'sort' and
+    # 'saatid' as intervention vars, so the single-intervention barley
+    # folder (dat/paper_bound_datasets/.../graph=barley-...) does not
+    # match. Force the root override here when --paper-bound-dataset-root
+    # is unset so callers don't have to remember the path.
+    if (args.load_paper_bound_dataset
+            and args.graph == 'barley'
+            and args.paper_bound_dataset_root is None):
+        barley_root = os.path.abspath(os.path.join(
+            os.path.dirname(__file__), '..', 'dat', 'barley-multi'))
+        if not os.path.isdir(barley_root):
+            raise FileNotFoundError(
+                "barley graph requires dat/barley-multi (joint do=sort,saatid"
+                " dataset). Symlink /local/eb/yushupan/pag-ncm-markovian-dat/"
+                "barley-multi -> dat/barley-multi or pass"
+                " --paper-bound-dataset-root explicitly. Looked at: {}".format(
+                    barley_root))
+        args.paper_bound_dataset_root = barley_root
+        rank_zero_info(
+            "[barley] auto-routing --paper-bound-dataset-root -> {}".format(
+                barley_root))
     trial_indices = get_trial_indices(args)
     total_trials = len(trial_indices)
     failed = []

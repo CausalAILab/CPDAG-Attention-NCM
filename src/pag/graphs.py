@@ -150,60 +150,122 @@ def _read_dag_cg(path):
 class ParentAdjConfig:
     """Per-graph metadata for the ``--parent-adj`` mask sampler.
 
-    Computed once at GraphConfig construction time from a ``_equiv.cg``
-    file. Captures (a) which edges are deterministically present, (b) which
-    are sampled with the parent-set + ordering scheme, and (c) the
-    candidate parent sets for the intervened variable.
+    Captures the high-level RL-sampling pseudocode:
 
-    Fields (all variable refs are uppercase):
-      always_present_edges
-        list of (src_name, dst_name) directed edges that must be in any
-        sampled adjacency. Includes every '->' edge from the equiv file
-        plus every '--' edge in a connected component that does NOT
-        contain ``intervened_var`` (those are oriented per ``ground_truth``
-        from ``{graph}.cg``).
-      intervention_pairs
-        list of (u_name, v_name) UNORDERED pairs (u < v lex) whose
-        direction is sampled. These come from '--' edges inside the
-        connected component containing ``intervened_var``.
-      intervention_component
-        frozenset of variable names in the component containing
-        ``intervened_var``.
-      intervened_var
-        the variable to be intervened on (e.g. 'sort' for barley).
-      parent_set_candidates
-        tuple of tuples; each inner tuple is one candidate parent set
-        for ``intervened_var``. The sampler will pick one candidate per
-        step and force its members to precede ``intervened_var`` in the
-        sampled topological order.
+        Get chain components C_1, ..., C_n of the CPDAG E (the equiv file).
+        Order so C_1..C_k intersect X (intervention vars), C_{k+1}..C_n disjoint.
+        For each C_i with i in {k+1..n}: G_i = pdag_to_dag(C_i)  (precomputed).
+        For each C_i with i in {1..k}:
+          for each x in (X ∩ C_i):
+            sample valid Pa(x) ⊂ Neighbors(x, C_i)  ~ Categorical(candidate_logits[x])
+            orient (Pa(x) -> x) AND (x -> non-Pa neighbors) inside C_i
+          C_i = pdag_to_mpdag(C_i)
+          G_i = pdag_to_dag(C_i)
+        Combine all G_i with the directed '->' edges from equiv to get the full DAG.
+
+    Fields (variable refs are uppercase):
+      always_present_directed_edges
+        Tuple of (src, dst): the directed '->' edges in the equiv file.
+        Always present in every sampled adjacency.
+
+      intervention_vars
+        Tuple of variable names to intervene on (in stable order).
+
+      intervention_components
+        Tuple of frozensets, one per chain component that contains at
+        least one intervention variable.
+
+      non_intervention_components
+        Tuple of frozensets, one per chain component disjoint from
+        ``intervention_vars``. (Singleton components with no '--' edges
+        are excluded -- they have no edges to orient.)
+
+      non_intervention_dag_edges
+        Tuple of (src, dst) directed edges produced by running Dor-Tarsi
+        on each non-intervention component. Computed ONCE at config
+        build time, reused on every sample.
+
+      candidates_by_var
+        Mapping ``var_name -> tuple of frozensets``, one per intervention
+        variable. Each inner frozenset is one valid candidate parent set
+        ``Pa(x)``. The sampler draws ``Pa(x) ~ Categorical(candidate_logits[x])``.
+
+      neighbors_by_var
+        Mapping ``var_name -> tuple`` of x's '--'-neighbours in its chain
+        component, in stable (sorted) order. Used by the sampler to
+        orient ``x -> non-chosen-neighbour`` after picking ``Pa(x)``.
+
+      component_of_var
+        Mapping ``var_name -> frozenset`` (the chain component containing
+        x). Defined for every intervention variable.
+
+      undirected_edges_in_component
+        Mapping ``frozenset(component) -> tuple of (u, v) sorted pairs``,
+        listing the '--' edges entirely inside that component. Used by
+        the sampler to assemble the per-component PDAG.
     """
 
-    def __init__(self, always_present_edges, intervention_pairs,
-                 intervention_component, intervened_var,
-                 parent_set_candidates):
-        self.always_present_edges = tuple(
-            (str(s).upper(), str(d).upper()) for (s, d) in always_present_edges)
-        self.intervention_pairs = tuple(
-            (str(a).upper(), str(b).upper()) for (a, b) in intervention_pairs)
-        self.intervention_component = frozenset(
-            str(v).upper() for v in intervention_component)
-        self.intervened_var = str(intervened_var).upper()
-        if self.intervened_var not in self.intervention_component:
-            raise ValueError(
-                "intervened_var {!r} not in intervention_component {}".format(
-                    self.intervened_var, sorted(self.intervention_component)))
-        self.parent_set_candidates = tuple(
-            tuple(str(v).upper() for v in cand) for cand in parent_set_candidates)
-        for cand in self.parent_set_candidates:
-            for v in cand:
-                if v not in self.intervention_component:
-                    raise ValueError(
-                        "parent-set candidate variable {!r} not in"
-                        " intervention component {}".format(
-                            v, sorted(self.intervention_component)))
-                if v == self.intervened_var:
-                    raise ValueError(
-                        "intervened_var {!r} cannot also be a parent-set candidate".format(v))
+    def __init__(self,
+                 always_present_directed_edges,
+                 intervention_vars,
+                 intervention_components,
+                 non_intervention_components,
+                 non_intervention_dag_edges,
+                 candidates_by_var,
+                 neighbors_by_var,
+                 component_of_var,
+                 undirected_edges_in_component):
+        self.always_present_directed_edges = tuple(
+            (str(s).upper(), str(d).upper())
+            for (s, d) in always_present_directed_edges)
+        self.intervention_vars = tuple(
+            str(v).upper() for v in intervention_vars)
+        self.intervention_components = tuple(
+            frozenset(str(v).upper() for v in c) for c in intervention_components)
+        self.non_intervention_components = tuple(
+            frozenset(str(v).upper() for v in c) for c in non_intervention_components)
+        self.non_intervention_dag_edges = tuple(
+            (str(s).upper(), str(d).upper())
+            for (s, d) in non_intervention_dag_edges)
+        self.candidates_by_var = {
+            str(v).upper(): tuple(
+                frozenset(str(p).upper() for p in cand) for cand in cands)
+            for v, cands in candidates_by_var.items()
+        }
+        self.neighbors_by_var = {
+            str(v).upper(): tuple(str(n).upper() for n in nbrs)
+            for v, nbrs in neighbors_by_var.items()
+        }
+        self.component_of_var = {
+            str(v).upper(): frozenset(str(n).upper() for n in c)
+            for v, c in component_of_var.items()
+        }
+        # Re-key by frozenset (it is the canonical id for a component).
+        self.undirected_edges_in_component = {
+            frozenset(str(v).upper() for v in comp): tuple(
+                tuple(sorted((str(a).upper(), str(b).upper()))) for (a, b) in edges)
+            for comp, edges in undirected_edges_in_component.items()
+        }
+
+        # Sanity checks.
+        if not self.intervention_vars:
+            raise ValueError("intervention_vars must be non-empty.")
+        for v in self.intervention_vars:
+            if v not in self.candidates_by_var:
+                raise ValueError(
+                    "intervention var {!r} has no entry in candidates_by_var".format(v))
+            if v not in self.component_of_var:
+                raise ValueError(
+                    "intervention var {!r} has no entry in component_of_var".format(v))
+            for cand in self.candidates_by_var[v]:
+                for parent in cand:
+                    if parent not in self.component_of_var[v]:
+                        raise ValueError(
+                            "candidate parent {!r} for {!r} not in its component {}".format(
+                                parent, v, sorted(self.component_of_var[v])))
+                    if parent == v:
+                        raise ValueError(
+                            "{!r} cannot be its own parent-set member".format(v))
 
 
 def _connected_components(nodes, edges):
@@ -229,86 +291,201 @@ def _connected_components(nodes, edges):
     return list(groups.values())
 
 
-def build_parent_adj_config(graph_name, intervened_var, parent_set_candidates,
+def _build_per_component_pdag(component_names, name_to_idx, eq_undirected_norm):
+    """Build a small PDAG numpy array (int) for a single chain component.
+
+    Returns ``(P, local_index)`` where ``P`` has shape ``(|component|, |component|)``
+    with all '--' edges in the component represented as ``P[i,j] = P[j,i] = 1``,
+    and ``local_index[name] = i`` maps a global variable name to its row in P.
+    """
+    import numpy as np
+    nodes = sorted(component_names, key=lambda v: name_to_idx[v])
+    local = {v: i for i, v in enumerate(nodes)}
+    n = len(nodes)
+    P = np.zeros((n, n), dtype=np.int64)
+    for (a, b) in eq_undirected_norm:
+        if a in local and b in local:
+            P[local[a], local[b]] = 1
+            P[local[b], local[a]] = 1
+    return P, local, nodes
+
+
+def _enumerate_valid_parent_sets(x, neighbors, P_component, local_index):
+    """Return all subsets of ``neighbors`` that are MEC-valid as Pa(x).
+
+    A subset is valid iff orienting (Pa -> x) AND (x -> non-Pa neighbors)
+    leaves a PDAG that admits a Meek-closed Dor-Tarsi extension WITHOUT
+    creating any new unshielded v-structure at x.
+
+    Practically: x acquires multiple parents (|Pa| > 1) iff every pair
+    of Pa members is adjacent in the component PDAG (otherwise an
+    unshielded collider at x is implied). Since the equiv file's
+    components are typically sparse, this prunes most multi-parent sets.
+
+    We do a brute-force enumeration over the 2^|N(x)| subsets and check
+    pairwise adjacency among Pa members.
+    """
+    import itertools
+    valid = []
+    n_nbr = len(neighbors)
+    nbr_local = [local_index[n] for n in neighbors]
+    x_local = local_index[x]
+    for r in range(n_nbr + 1):
+        for combo in itertools.combinations(range(n_nbr), r):
+            # Check pairwise adjacency among Pa members in the component.
+            ok = True
+            for i, j in itertools.combinations(combo, 2):
+                ai, bi = nbr_local[i], nbr_local[j]
+                # adjacent if either P[ai,bi] or P[bi,ai] is 1.
+                if P_component[ai, bi] == 0 and P_component[bi, ai] == 0:
+                    ok = False
+                    break
+            if ok:
+                valid.append(frozenset(neighbors[k] for k in combo))
+    return tuple(valid)
+
+
+def build_parent_adj_config(graph_name, intervention_vars,
+                            candidates_by_var=None,
                             cg_dir=None):
     """Compute a :class:`ParentAdjConfig` for ``graph_name``.
 
-    Reads ``{graph_name}_equiv.cg`` (must exist) and ``{graph_name}.cg``
-    (must exist; supplies ground-truth orientations for non-intervention
-    '--' edges).
+    Reads ``{graph_name}_equiv.cg`` (must exist). Does NOT read
+    ``{graph_name}.cg`` -- non-intervention component orientations are
+    derived from the equiv file's MEC via Meek + Dor-Tarsi (lowest-index
+    sink), not from the ground-truth DAG.
+
+    Parameters
+    ----------
+    graph_name : str
+    intervention_vars : iterable of str
+        Variables to intervene on. Each one's chain component becomes an
+        "intervention component"; sampling per-step picks Pa(x) for each.
+    candidates_by_var : dict[str, iterable[iterable[str]]] or None
+        Per-variable candidate parent sets. If ``None`` (default), all
+        MEC-valid Pa(x) are auto-enumerated for each x. Pass an explicit
+        list to restrict (e.g. exclude the empty set, or pin a singleton).
     """
+    import numpy as np
+    from .pdag import meek_closure, dor_tarsi
+
     base = cg_dir if cg_dir is not None else _cg_dir()
     equiv_path = os.path.join(base, "{}_equiv.cg".format(graph_name))
-    gt_path = os.path.join(base, "{}.cg".format(graph_name))
-
     eq_nodes, eq_directed, eq_undirected = read_equiv_cg(equiv_path)
-    gt_nodes, gt_directed = _read_dag_cg(gt_path)
 
-    if eq_nodes != gt_nodes:
-        raise ValueError(
-            "{}: node lists differ between {} and {}.".format(
-                graph_name, equiv_path, gt_path))
-
-    # Build a lookup: for each unordered pair {u, v} declared as '--' in
-    # equiv, find the orientation in the GT DAG.
-    gt_dir_set = set(gt_directed)
-    intervened = str(intervened_var).upper()
+    nodes_upper = [str(n).upper() for n in eq_nodes]
+    name_to_idx = {n: i for i, n in enumerate(nodes_upper)}
     eq_undirected_norm = [
         (str(a).upper(), str(b).upper()) for (a, b) in eq_undirected]
-    nodes_upper = [str(n).upper() for n in eq_nodes]
-    if intervened not in nodes_upper:
-        raise ValueError(
-            "intervened_var {!r} not present in graph '{}' nodes".format(
-                intervened, graph_name))
+    intervention_set = {str(v).upper() for v in intervention_vars}
+    intervention_order = tuple(str(v).upper() for v in intervention_vars)
 
-    # Connected components on the '--'-only undirected subgraph.
-    components = _connected_components(nodes_upper, [
-        (a, b) for (a, b) in eq_undirected_norm])
-    intervention_component = next(
-        (comp for comp in components if intervened in comp), None)
-    if intervention_component is None:
-        # Singleton -- intervened var has no '--' edges. Still a valid
-        # configuration; the intervention component is just {intervened}.
-        intervention_component = [intervened]
-    intervention_set = set(intervention_component)
-
-    intervention_pairs = []
-    non_intervention_oriented = []  # (src, dst) per GT
-    for (a, b) in eq_undirected_norm:
-        if a in intervention_set and b in intervention_set:
-            # Sampled. Canonicalize unordered.
-            intervention_pairs.append(tuple(sorted((a, b))))
-            continue
-        # Outside intervention component: orient per GT.
-        a_up = str(a).upper()
-        b_up = str(b).upper()
-        # GT edges in equiv file may be lowercase like the file itself; normalize.
-        # gt_dir_set entries are case-sensitive matches against gt_nodes.
-        # We compare case-insensitively by re-normalising both sides.
-        gt_dir_upper = {(str(s).upper(), str(d).upper()) for (s, d) in gt_directed}
-        if (a_up, b_up) in gt_dir_upper:
-            non_intervention_oriented.append((a_up, b_up))
-        elif (b_up, a_up) in gt_dir_upper:
-            non_intervention_oriented.append((b_up, a_up))
-        else:
+    for v in intervention_set:
+        if v not in name_to_idx:
             raise ValueError(
-                "{}: undirected edge {{{}, {}}} declared in equiv has no"
-                " corresponding directed edge in the GT DAG.".format(
-                    graph_name, a, b))
+                "intervention variable {!r} not present in graph '{}' nodes".format(
+                    v, graph_name))
 
-    # Always-present edges = every '->' from equiv + every non-intervention
-    # '--' edge oriented per GT. Both directions of intervention '--' edges
-    # are SAMPLED (not in always_present_edges).
-    always_present_edges = [
+    # Chain components of the '--'-only subgraph (singletons included).
+    components = _connected_components(nodes_upper, eq_undirected_norm)
+
+    # Bucket components: intervention vs non-intervention.
+    intervention_components = []
+    non_intervention_components = []
+    for comp in components:
+        comp_set = frozenset(comp)
+        if comp_set & intervention_set:
+            intervention_components.append(comp_set)
+        else:
+            non_intervention_components.append(comp_set)
+
+    # For each variable, find its component (only meaningful for intervention vars).
+    component_of_var = {}
+    for v in intervention_set:
+        for comp in intervention_components:
+            if v in comp:
+                component_of_var[v] = comp
+                break
+
+    # For each variable, '--'-neighbours within its component.
+    neighbors_by_var = {}
+    for v in intervention_set:
+        comp = component_of_var[v]
+        nbrs = []
+        for (a, b) in eq_undirected_norm:
+            if a in comp and b in comp:
+                if a == v and b != v:
+                    nbrs.append(b)
+                elif b == v and a != v:
+                    nbrs.append(a)
+        # Stable order by global var index.
+        nbrs = sorted(set(nbrs), key=lambda n: name_to_idx[n])
+        neighbors_by_var[v] = tuple(nbrs)
+
+    # '--' edges grouped by component (used by the sampler to assemble PDAGs).
+    undirected_edges_in_component = {}
+    for comp in intervention_components + non_intervention_components:
+        edges = []
+        for (a, b) in eq_undirected_norm:
+            if a in comp and b in comp:
+                edges.append(tuple(sorted((a, b))))
+        undirected_edges_in_component[comp] = tuple(sorted(set(edges)))
+
+    # Auto-enumerate MEC-valid Pa(x) candidates for any var lacking an
+    # explicit list.
+    if candidates_by_var is None:
+        candidates_by_var = {}
+    candidates_by_var = {str(k).upper(): v for k, v in candidates_by_var.items()}
+    final_candidates = {}
+    for v in intervention_set:
+        comp = component_of_var[v]
+        nbrs = neighbors_by_var[v]
+        P_comp, local_idx, _ = _build_per_component_pdag(
+            comp, name_to_idx, eq_undirected_norm)
+        if v in candidates_by_var:
+            user_cands = tuple(frozenset(str(p).upper() for p in c)
+                               for c in candidates_by_var[v])
+            # Validate that each user-supplied candidate is MEC-valid.
+            valid_set = set(_enumerate_valid_parent_sets(v, nbrs, P_comp, local_idx))
+            for cand in user_cands:
+                if cand not in valid_set:
+                    raise ValueError(
+                        "Pa({}) candidate {} is not MEC-valid for graph '{}'."
+                        " Valid candidates would be: {}".format(
+                            v, sorted(cand), graph_name,
+                            [sorted(c) for c in sorted(valid_set, key=lambda s: (len(s), sorted(s)))]))
+            final_candidates[v] = user_cands
+        else:
+            final_candidates[v] = _enumerate_valid_parent_sets(
+                v, nbrs, P_comp, local_idx)
+
+    # Pre-compute Dor-Tarsi DAGs for non-intervention components ONCE.
+    non_intervention_dag_edges = []
+    for comp in non_intervention_components:
+        if not undirected_edges_in_component.get(comp):
+            # Singleton (no '--' edges) -- nothing to orient.
+            continue
+        P_comp, local_idx, comp_nodes = _build_per_component_pdag(
+            comp, name_to_idx, eq_undirected_norm)
+        G = dor_tarsi(meek_closure(P_comp))
+        for i in range(len(comp_nodes)):
+            for j in range(len(comp_nodes)):
+                if G[i, j] == 1 and G[j, i] == 0:
+                    non_intervention_dag_edges.append((comp_nodes[i], comp_nodes[j]))
+
+    always_present_directed_edges = [
         (str(s).upper(), str(d).upper()) for (s, d) in eq_directed]
-    always_present_edges += non_intervention_oriented
 
     return ParentAdjConfig(
-        always_present_edges=always_present_edges,
-        intervention_pairs=intervention_pairs,
-        intervention_component=intervention_component,
-        intervened_var=intervened,
-        parent_set_candidates=parent_set_candidates,
+        always_present_directed_edges=always_present_directed_edges,
+        intervention_vars=intervention_order,
+        intervention_components=intervention_components,
+        non_intervention_components=non_intervention_components,
+        non_intervention_dag_edges=non_intervention_dag_edges,
+        candidates_by_var=final_candidates,
+        neighbors_by_var=neighbors_by_var,
+        component_of_var=component_of_var,
+        undirected_edges_in_component=undirected_edges_in_component,
     )
 
 
@@ -416,36 +593,20 @@ class GraphConfig:
         self.parent_adj_config = parent_adj_config
         if parent_adj_config is not None:
             # Sanity check the references are all in this graph's variable list.
-            unknown_in_pa = []
-            for (s, d) in parent_adj_config.always_present_edges:
-                if s not in self._name_to_idx:
-                    unknown_in_pa.append(s)
-                if d not in self._name_to_idx:
-                    unknown_in_pa.append(d)
-            for (a, b) in parent_adj_config.intervention_pairs:
-                if a not in self._name_to_idx:
-                    unknown_in_pa.append(a)
-                if b not in self._name_to_idx:
-                    unknown_in_pa.append(b)
-            if parent_adj_config.intervened_var not in self._name_to_idx:
-                unknown_in_pa.append(parent_adj_config.intervened_var)
-            if unknown_in_pa:
+            unknown = set()
+            for (s, d) in parent_adj_config.always_present_directed_edges:
+                if s not in self._name_to_idx: unknown.add(s)
+                if d not in self._name_to_idx: unknown.add(d)
+            for v in parent_adj_config.intervention_vars:
+                if v not in self._name_to_idx: unknown.add(v)
+            for comp in (parent_adj_config.intervention_components
+                         + parent_adj_config.non_intervention_components):
+                for v in comp:
+                    if v not in self._name_to_idx: unknown.add(v)
+            if unknown:
                 raise ValueError(
                     "parent_adj_config references unknown variables: {}".format(
-                        sorted(set(unknown_in_pa))))
-            # Every always_present edge must appear in allowed_edges; every
-            # intervention pair must have BOTH directions in allowed_edges
-            # (so the sampler has logits for either orientation).
-            allowed_set = set(self.allowed_edges)
-            for edge in parent_adj_config.always_present_edges:
-                if edge not in allowed_set:
-                    raise ValueError(
-                        "parent_adj.always_present_edges {} not in allowed_edges".format(edge))
-            for (a, b) in parent_adj_config.intervention_pairs:
-                if (a, b) not in allowed_set or (b, a) not in allowed_set:
-                    raise ValueError(
-                        "parent_adj.intervention_pair {{{}, {}}} requires BOTH"
-                        " directions in allowed_edges".format(a, b))
+                        sorted(unknown)))
 
     def _normalize_edge(self, edge):
         src, dst = edge
@@ -717,48 +878,105 @@ GRAPH_CONFIGS = {
 
 
 def _build_barley_graph_config():
-    """Build the barley GraphConfig by parsing dat/cg/barley[_equiv].cg.
+    """Build the barley GraphConfig by parsing dat/cg/barley_equiv.cg.
 
-    Done lazily-ish (at module import time, but after the rest of
-    GRAPH_CONFIGS is populated, so a missing cg file does not block imports
-    of unrelated graphs). The resulting entry is registered into
-    GRAPH_CONFIGS.
+    Uses the new --parent-adj scheme: chain components are computed,
+    intervention components carry per-x parent-set candidates, and
+    non-intervention components are pre-extended with Dor-Tarsi (no GT
+    peek). Done at module import time; if the equiv file is missing this
+    function returns None and ``get_graph_config('barley')`` raises a
+    clear error when first requested.
     """
     base = _cg_dir()
     equiv_path = os.path.join(base, "barley_equiv.cg")
-    gt_path = os.path.join(base, "barley.cg")
-    if not (os.path.isfile(equiv_path) and os.path.isfile(gt_path)):
-        # Not an error at import time -- get_graph_config('barley') will
-        # raise its own clear error when actually requested.
+    if not os.path.isfile(equiv_path):
         return None
 
     eq_nodes, eq_directed, eq_undirected = read_equiv_cg(equiv_path)
+
+    # Default barley experiment: joint intervention on 'sort' and
+    # 'saatid' (matches the metadata shipped in dat/barley-multi, where
+    # bound_do = {sort=0, saatid=0}). Pa(x) candidates are auto-enumerated
+    # over the MEC -- no manual whitelist -- so the sampler covers every
+    # valid orientation choice.
     parent_adj = build_parent_adj_config(
         graph_name='barley',
-        intervened_var='sort',
-        parent_set_candidates=[('sorttkv',), ('srtsize',), ('srtprot',)],
+        intervention_vars=['sort', 'saatid'],
+        candidates_by_var=None,
         cg_dir=base,
     )
 
-    # allowed_edges = every '->' from equiv (always present)
-    #               + GT-oriented '--' edges in non-intervention components
-    #                 (always present)
-    #               + BOTH directions of '--' edges in the intervention
-    #                 component (sampled with the parent-adj XOR rule).
-    allowed = list(parent_adj.always_present_edges)
-    for (a, b) in parent_adj.intervention_pairs:
-        allowed.append((a, b))
-        allowed.append((b, a))
+    # allowed_edges: every '->' from equiv + every directed edge ANY
+    # sample could produce. With the new sampler the latter includes:
+    #   * Both directions of every '--' edge in any intervention component
+    #     (sampler may orient either way depending on Pa(x) choice).
+    #   * Pre-computed Dor-Tarsi orientations for non-intervention
+    #     components (fixed; only one direction).
+    allowed = list((str(s).upper(), str(d).upper()) for (s, d) in eq_directed)
+    allowed += list(parent_adj.non_intervention_dag_edges)
+    for comp in parent_adj.intervention_components:
+        for (a, b) in parent_adj.undirected_edges_in_component.get(comp, ()):
+            allowed.append((a, b))
+            allowed.append((b, a))
+    # De-dup while preserving order.
+    seen = set(); allowed_unique = []
+    for e in allowed:
+        if e not in seen:
+            seen.add(e); allowed_unique.append(e)
+    allowed = allowed_unique
 
-    # fixed_dag_edges: a single plausible orientation that is consistent
-    # with the GT DAG. Used when mask_structure='fixed'. Just the GT.
-    gt_nodes, gt_directed = _read_dag_cg(gt_path)
-    fixed = [(str(s).upper(), str(d).upper()) for (s, d) in gt_directed]
-    # Drop fixed edges that aren't in allowed_edges (defensive: GT may
-    # contain edges that were not declared in equiv at all -- shouldn't
-    # happen for barley but cheap to enforce).
+    # fixed_dag_edges: pick one self-consistent DAG. Easiest: equiv '->'
+    # edges + the non-intervention Dor-Tarsi orientations + Dor-Tarsi
+    # extension of each intervention component with Pa(x) = empty for
+    # every x (so x is the root of its component and orients edges OUT).
+    # Compute that on the fly.
+    import numpy as np
+    name_to_idx = {n: i for i, n in enumerate(parent_adj.intervention_vars + ())}
+    # Re-derive name_to_idx properly (parent_adj_vars only has intervention vars).
+    full_name_to_idx = {n.upper(): i for i, n in enumerate(eq_nodes)}
+    fixed = list((str(s).upper(), str(d).upper()) for (s, d) in eq_directed)
+    fixed += list(parent_adj.non_intervention_dag_edges)
+    for comp in parent_adj.intervention_components:
+        comp_nodes = sorted(comp, key=lambda v: full_name_to_idx[v])
+        local = {v: i for i, v in enumerate(comp_nodes)}
+        n = len(comp_nodes)
+        P = np.zeros((n, n), dtype=np.int64)
+        # Start with every '--' edge in the component.
+        for (a, b) in parent_adj.undirected_edges_in_component.get(comp, ()):
+            P[local[a], local[b]] = 1
+            P[local[b], local[a]] = 1
+        # Apply Pa(x) = first candidate (singleton) for each intervention
+        # x in this component, just to anchor a fixed DAG. (Used only by
+        # mask_structure='fixed'; not by REINFORCE.)
+        for x in parent_adj.intervention_vars:
+            if x not in comp:
+                continue
+            cands = parent_adj.candidates_by_var[x]
+            if not cands:
+                continue
+            chosen = list(cands[0])
+            x_local = local[x]
+            for nbr in parent_adj.neighbors_by_var[x]:
+                nbr_local = local[nbr]
+                if nbr in chosen:
+                    P[x_local, nbr_local] = 0  # nbr -> x
+                else:
+                    P[nbr_local, x_local] = 0  # x -> nbr
+        from .pdag import meek_closure, dor_tarsi
+        G = dor_tarsi(meek_closure(P))
+        for i in range(n):
+            for j in range(n):
+                if G[i, j] == 1 and G[j, i] == 0:
+                    fixed.append((comp_nodes[i], comp_nodes[j]))
+    # Restrict fixed to entries in allowed.
     allowed_set = set(allowed)
     fixed = [e for e in fixed if e in allowed_set]
+    # De-dup.
+    seen = set(); fixed_unique = []
+    for e in fixed:
+        if e not in seen:
+            seen.add(e); fixed_unique.append(e)
+    fixed = fixed_unique
 
     return GraphConfig(
         name='barley',
@@ -790,3 +1008,5 @@ def get_graph_config(name):
         raise ValueError("Unknown graph '{}'. Supported: {}.".format(
             name, supported_graph_names()))
     return GRAPH_CONFIGS[name]
+
+

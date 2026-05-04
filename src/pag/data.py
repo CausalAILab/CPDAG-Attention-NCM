@@ -184,7 +184,19 @@ def load_binary_table(path):
 def _load_dict_binary_table(dat, preferred_columns=None):
     if preferred_columns is None:
         preferred_columns = ["X", "Y", "Z"]
-    columns = [col for col in preferred_columns if col in dat]
+    # Case-insensitive match: build lookup of dat keys by uppercase. The
+    # graph configs use uppercase variable names but stored data dicts
+    # often use lowercase (e.g. barley_dat.th). Returned column names use
+    # the dat-dict's original case so downstream metadata lookups (which
+    # were written against the data) keep working.
+    upper_to_actual = {str(k).upper(): k for k in dat.keys()}
+    matched = []
+    for col in preferred_columns:
+        if col in dat:
+            matched.append(col)
+        elif str(col).upper() in upper_to_actual:
+            matched.append(upper_to_actual[str(col).upper()])
+    columns = matched
     if not columns:
         columns = list(dat.keys())
     if not columns:
@@ -286,13 +298,7 @@ def load_paper_bound_dataset(num_rows, graph_name, trial_index, dim=1, root=None
     if root is None:
         root = os.path.abspath(os.path.join(
             os.path.dirname(__file__), "..", "..", "dat", "paper_bound_datasets"))
-    dataset_dir = os.path.join(
-        root,
-        "graph={}-n_samples={}-dim={}-trial_index={}".format(
-            graph_name, int(num_rows), int(dim), int(trial_index)),
-    )
-    if not os.path.isdir(dataset_dir):
-        raise ValueError("can not find data to load: {}".format(dataset_dir))
+    dataset_dir = _resolve_paper_bound_dir(root, graph_name, num_rows, dim, trial_index)
 
     loaded = _load_paper_bound_data_file(dataset_dir, graph_name)
     if loaded is not None:
@@ -301,6 +307,43 @@ def load_paper_bound_dataset(num_rows, graph_name, trial_index, dim=1, root=None
     metadata = _read_json_if_exists(os.path.join(dataset_dir, "data_metadata.json"))
     hyperparams = _read_json_if_exists(os.path.join(dataset_dir, "hyperparams.json"))
     return _regenerate_paper_bound_dataset(dataset_dir, metadata, hyperparams)
+
+
+def _resolve_paper_bound_dir(root, graph_name, num_rows, dim, trial_index):
+    """Locate the dataset folder for one (graph, n_samples, dim, trial).
+
+    Tries the canonical pattern
+        graph={name}-n_samples={N}-dim={D}-trial_index={I}
+    first. If that folder doesn't exist, falls back to a glob search
+    that allows arbitrary extra segments between ``dim={D}`` and
+    ``trial_index={I}`` -- e.g. barley-multi uses
+        graph=barley-n_samples=...-dim=1-bound_do=saatid0_sort0-trial_index=...
+    and high-dim square uses
+        graph=square-n_samples=...-dim=8-vW8_X1_Y1_Z8-trial_index=...
+    Returns the absolute path of the matched folder, or raises with a
+    clear error listing what was searched.
+    """
+    import glob
+    canonical = os.path.join(
+        root,
+        "graph={}-n_samples={}-dim={}-trial_index={}".format(
+            graph_name, int(num_rows), int(dim), int(trial_index)))
+    if os.path.isdir(canonical):
+        return canonical
+    pattern = os.path.join(
+        root,
+        "graph={}-n_samples={}-dim={}-*trial_index={}".format(
+            graph_name, int(num_rows), int(dim), int(trial_index)))
+    matches = sorted(glob.glob(pattern))
+    if not matches:
+        raise ValueError(
+            "can not find data to load: tried\n  {}\nand glob\n  {}".format(
+                canonical, pattern))
+    if len(matches) > 1:
+        raise ValueError(
+            "ambiguous dataset folder: glob {} matched {} folders:\n  {}".format(
+                pattern, len(matches), "\n  ".join(matches)))
+    return matches[0]
 
 
 def make_synthetic_binary_table(
@@ -555,6 +598,45 @@ def probability_table_kl(truth_table, model_table, eps=1e-7):
     return float((p_t * (np.log(p_t) - np.log(p_m))).sum())
 
 
+def per_variable_marginal_kl(emp_data, model_data, eps=1e-6):
+    """Per-coordinate Bernoulli marginal KL between two binary tables.
+
+    For each column d, treats the empirical mean as the parameter of a
+    Bernoulli marginal, and computes
+        KL_d  =  KL(P_emp(X_d) || P_model(X_d))
+              =  p_e log(p_e/p_m) + (1-p_e) log((1-p_e)/(1-p_m))
+    where ``p_e = emp_data[:, d].mean()`` and similarly for ``p_m``.
+
+    Useful for large graphs (e.g. barley with 48 binary variables) where
+    the empirical joint table over 2^N states is meaningless. Per-coord
+    marginal KL is a cheap diagnostic that catches gross marginal-fit
+    failures. It does NOT detect joint-correlation mismatches, so it is
+    a logging signal -- not a model-selection criterion.
+
+    Returns a dict:
+      'per_coord' : list[float] of length total_feature_dim
+      'mean'      : float -- mean over coords
+      'max'       : float -- max over coords
+      'argmax'    : int   -- index of the worst-fit coord
+    """
+    emp = _to_binary_tensor(emp_data).cpu().float()
+    mdl = _to_binary_tensor(model_data).cpu().float()
+    if emp.shape[1] != mdl.shape[1]:
+        raise ValueError(
+            "per_variable_marginal_kl: column counts disagree ({} vs {})".format(
+                emp.shape[1], mdl.shape[1]))
+    p_e = emp.mean(dim=0).clamp(eps, 1.0 - eps)
+    p_m = mdl.mean(dim=0).clamp(eps, 1.0 - eps)
+    kl = p_e * (T.log(p_e) - T.log(p_m)) + (1.0 - p_e) * (T.log(1.0 - p_e) - T.log(1.0 - p_m))
+    kl_list = [float(v) for v in kl.tolist()]
+    return {
+        'per_coord': kl_list,
+        'mean': float(np.mean(kl_list)),
+        'max': float(np.max(kl_list)),
+        'argmax': int(np.argmax(kl_list)),
+    }
+
+
 def estimate_query_from_table(prob_table, do_vars, query_vars, variable_names):
     """Estimate P(query | do(...)) from a probability table using the conditional.
 
@@ -785,12 +867,10 @@ def load_paper_bound_ground_truth(num_rows, graph_name, trial_index,
     if root is None:
         root = os.path.abspath(os.path.join(
             os.path.dirname(__file__), '..', '..', 'dat', 'paper_bound_datasets'))
-    dataset_dir = os.path.join(
-        root,
-        "graph={}-n_samples={}-dim={}-trial_index={}".format(
-            graph_name, int(num_rows), int(dim), int(trial_index)),
-    )
-    if not os.path.isdir(dataset_dir):
+    try:
+        dataset_dir = _resolve_paper_bound_dir(
+            root, graph_name, num_rows, dim, trial_index)
+    except ValueError:
         return None
 
     candidates = [
@@ -809,25 +889,42 @@ def load_paper_bound_ground_truth(num_rows, graph_name, trial_index,
     if do_vars is None or query_vars is None:
         return payload
 
-    if len(do_vars) != 1 or len(query_vars) != 1:
+    if len(query_vars) != 1:
         raise ValueError(
-            "load_paper_bound_ground_truth needs exactly one do-variable and one query variable.")
-    do_val = list(do_vars.values())[0]
+            "load_paper_bound_ground_truth needs exactly one query variable.")
+    q_name = list(query_vars.keys())[0]
     q_val = list(query_vars.values())[0]
-    treatment_key = str(int(do_val))
-    bounds_by_treat = payload.get('bounds_by_treatment_value', {})
-    entry = bounds_by_treat.get(treatment_key)
+    metrics = payload.get('metrics', {})
+
+    # Two metadata schemas:
+    #   * Single do-var (chain/backdoor/square/four_clique):
+    #       payload['bounds_by_treatment_value'] keyed by str(int(do_val))
+    #   * Joint do-vars (barley-multi): payload['bounds_by_treatment_event']
+    #       keyed by JSON-dict string with sorted keys, e.g.
+    #       '{"saatid":0,"sort":0}'.
+    entry = None
+    if len(do_vars) == 1:
+        do_val = list(do_vars.values())[0]
+        bounds_by_treat = payload.get('bounds_by_treatment_value', {})
+        entry = bounds_by_treat.get(str(int(do_val)))
+    if entry is None:
+        # Try the joint schema (works for both 1- and N-var do).
+        sorted_do = {k: int(v) for k, v in sorted(do_vars.items())}
+        event_key = json.dumps(sorted_do, separators=(',', ':'))
+        bounds_by_event = payload.get('bounds_by_treatment_event', {})
+        entry = bounds_by_event.get(event_key)
     if entry is None:
         return None
-    do_name = list(do_vars.keys())[0]
-    q_name = list(query_vars.keys())[0]
-    metrics = payload.get('metrics', {})
+
+    # Build "X=v" or "saatid=0, sort=0" suffix used in metric keys.
+    sorted_do = sorted(do_vars.items())
+    do_eq_str = ", ".join("{}={}".format(k, int(v)) for (k, v) in sorted_do)
 
     p_marginal = metrics.get("true_P({}={})".format(q_name, int(q_val)))
     p_conditional = metrics.get(
-        "true_P({}={} | {}={})".format(q_name, int(q_val), do_name, int(do_val)))
+        "true_P({}={} | {})".format(q_name, int(q_val), do_eq_str))
     p_adjusted = metrics.get(
-        "true_adjusted_P({}={} | do({}={}))".format(q_name, int(q_val), do_name, int(do_val)))
+        "true_adjusted_P({}={} | do({}))".format(q_name, int(q_val), do_eq_str))
 
     # Multi-adjustment metadata schema (used by 'square' and 'four_clique'):
     # one ``true_adjusted_<KEY>_P(...)`` metric per adjustment entry, where
@@ -839,7 +936,7 @@ def load_paper_bound_ground_truth(num_rows, graph_name, trial_index,
     # them through for diagnostics / plotting / data-filter pairwise gaps.
     p_adjusted_by_var = {}
     prefix = "true_adjusted_"
-    suffix = "_P({}={} | do({}={}))".format(q_name, int(q_val), do_name, int(do_val))
+    suffix = "_P({}={} | do({}))".format(q_name, int(q_val), do_eq_str)
     for k, v in metrics.items():
         if k.startswith(prefix) and k.endswith(suffix):
             adj_name = k[len(prefix):-len(suffix)]

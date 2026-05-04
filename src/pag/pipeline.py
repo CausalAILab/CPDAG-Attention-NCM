@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from .data import (BinaryTableDataset, binary_table_probability_table, probability_table_kl,
-                    compute_query_bounds, empirical_entropy)
+                    compute_query_bounds, empirical_entropy, per_variable_marginal_kl)
 from .graphs import get_graph_config
 from .model import PAGModel
 
@@ -77,6 +77,9 @@ class PAGPipeline(pl.LightningModule):
         self._ground_truth_query_bounds_override = ground_truth_query_bounds
 
         self.batch_size = hyperparams.get('batch-size', 256)
+        # Dataloader workers: 0 disables multiprocessing (default for
+        # historical determinism); >0 enables persistent workers.
+        self.num_workers = int(hyperparams.get('num-workers', 4))
         self.lr = hyperparams.get('lr', 1e-3)
         self.post_freeze_lr = hyperparams.get('post-freeze-lr')
         if self.post_freeze_lr is None:
@@ -372,6 +375,7 @@ class PAGPipeline(pl.LightningModule):
             residual=hyperparams.get('residual', True),
             edge_pair_mode=hyperparams.get('edge-pair-mode', 'independent'),
             ar_head=hyperparams.get('ar-head', False),
+            parent_adj_mode=hyperparams.get('parent-adj', False),
         )
         self.initial_adjacency = self.model.get_observed_adjacency().detach().cpu().clone()
 
@@ -536,9 +540,9 @@ class PAGPipeline(pl.LightningModule):
             batch_size=self.batch_size,
             shuffle=True,
             drop_last=False,
-            num_workers=4,
+            num_workers=self.num_workers,
             pin_memory=True,
-            persistent_workers=True,
+            persistent_workers=(self.num_workers > 0),
         )
 
     def val_dataloader(self):
@@ -549,9 +553,9 @@ class PAGPipeline(pl.LightningModule):
             batch_size=self.batch_size,
             shuffle=False,
             drop_last=False,
-            num_workers=4,
+            num_workers=self.num_workers,
             pin_memory=True,
-            persistent_workers=True,
+            persistent_workers=(self.num_workers > 0),
         )
 
     def _reset_optimizer_for_post_freeze_phase(self):
@@ -2094,8 +2098,7 @@ class PAGPipeline(pl.LightningModule):
             )
             self.trainer.should_stop = True
 
-        if (self.ground_truth_prob_table is None
-                or self.validation_sample_count <= 0):
+        if self.validation_sample_count <= 0:
             if self._validation_events:
                 rank_zero_info(
                     "=== validation epoch {} summary ===\n{}".format(
@@ -2103,6 +2106,44 @@ class PAGPipeline(pl.LightningModule):
                         "\n".join(self._validation_events),
                     )
                 )
+                self._validation_events.clear()
+            return
+
+        # Large-graph branch: skip the empirical-joint-table KL (which
+        # would be 2^N entries -- meaningless for barley) and log
+        # per-variable marginal KL instead. Activated when the pipeline
+        # has no ``ground_truth_prob_table`` (set to None for large /
+        # parent_adj graphs in pag_main).
+        if self.ground_truth_prob_table is None:
+            try:
+                sampled = self.model.sample_observational(
+                    sample_count=self.validation_sample_count,
+                    depth=self.validation_depth,
+                    device=self.device,
+                )
+            except (NotImplementedError, ValueError) as exc:
+                # Some sample paths still don't support every config (e.g.
+                # parent_adj sample_observational depends on _build_confidence_order
+                # which uses the soft adjacency; harmless to skip).
+                self._validation_events.append(
+                    "skipped sampling validation: {}".format(exc))
+                if self._validation_events:
+                    rank_zero_info("=== validation epoch {} summary ===\n{}".format(
+                        epoch_idx, "\n".join(self._validation_events)))
+                    self._validation_events.clear()
+                return
+            kl = per_variable_marginal_kl(self.train_data, sampled.detach())
+            self.log('val_per_var_kl_mean', kl['mean'],
+                     prog_bar=True, on_step=False, on_epoch=True)
+            self.log('val_per_var_kl_max', kl['max'],
+                     prog_bar=False, on_step=False, on_epoch=True)
+            # NOTE: per-var marginal KL is a logged DIAGNOSTIC; it is NOT
+            # used as a model-selection metric (the user wants val_nll
+            # for that). It catches gross marginal-fit failures but is
+            # blind to joint-correlation mismatches.
+            if self._validation_events:
+                rank_zero_info("=== validation epoch {} summary ===\n{}".format(
+                    epoch_idx, "\n".join(self._validation_events)))
                 self._validation_events.clear()
             return
         # Validation sampler runs the observational generative process for

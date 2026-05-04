@@ -255,49 +255,105 @@ class LearnableDAGAttentionMask(nn.Module):
         return False
 
     def _init_parent_adj_state(self, init_std):
-        """One-time setup for parent_adj_mode: precompute edge indices,
-        component layout, and allocate the constrained sampler's learnable
-        parameters (parent-set categorical + intervention-component Plackett-Luce)."""
+        """One-time setup for parent_adj_mode under the RL pseudocode.
+
+        For each intervention component, pre-computes the FULL list of
+        possible directed-edge sets (one per Cartesian-product combo of
+        per-x parent-set choices in that component) by running Meek +
+        Dor-Tarsi once per combo at config-build time. The sampler at
+        every step just samples a candidate index per x (the only
+        stochastic + learnable bit), looks up the cached edge list, and
+        writes those entries into W. No numpy / Meek / Dor-Tarsi work
+        per step.
+
+        Stores:
+          * ``self._pa_always_edges``: tuple of (i, j) indices for the
+            always-present directed edges (equiv '->' + non-intervention
+            Dor-Tarsi orientations).
+          * ``self._pa_intervention_components_state``: list of dicts,
+            one per intervention component. Each has:
+              - 'x_list': intervention variables in this component (in
+                stable order).
+              - 'scenarios': dict mapping tuple-of-(per-x candidate
+                index) -> tuple-of-(i, j) directed edges to add. One
+                entry per Cartesian combo of per-x candidate indices.
+          * ``self.candidate_logits``: ParameterDict ``{x: logits}``.
+            One Categorical per intervention variable. Sampled
+            per step; gradient flows here via REINFORCE log_prob_W.
+        """
+        import itertools as _it
+        from .pdag import meek_closure, dor_tarsi
+        import numpy as np
+
         pa = self.graph_config.parent_adj_config
         gc = self.graph_config
-        edge_to_idx = {edge: k for k, edge in enumerate(gc.allowed_edges)}
 
-        # 1. Indices of always-present edges.
-        self._pa_always_present_indices = tuple(sorted(
-            edge_to_idx[(s, d)] for (s, d) in pa.always_present_edges))
+        # ---- 1. Pre-baked directed edges (every step adds these to W).
+        always_present = list(pa.always_present_directed_edges)
+        always_present += list(pa.non_intervention_dag_edges)
+        self._pa_always_edges = tuple(
+            (gc.name_to_idx(s), gc.name_to_idx(d)) for (s, d) in always_present)
 
-        # 2. Intervention pair indices: for each unordered (a, b), store
-        # both directed edge indices so the sampler can flip a single bit
-        # to choose a->b or b->a.
-        intervention = []
-        for (a, b) in pa.intervention_pairs:
-            k_ab = edge_to_idx[(a, b)]
-            k_ba = edge_to_idx[(b, a)]
-            intervention.append((a, b, k_ab, k_ba))
-        self._pa_intervention_pair_indices = tuple(intervention)
-
-        # 3. Intervention component members (uppercase names + global var indices).
-        comp_names = sorted(pa.intervention_component, key=lambda v: gc.name_to_idx(v))
-        self._pa_component_var_names = tuple(comp_names)
-        self._pa_component_var_indices = tuple(gc.name_to_idx(v) for v in comp_names)
-        self._pa_component_pos_of = {v: i for i, v in enumerate(comp_names)}
-        self._pa_intervened_position_in_component = self._pa_component_pos_of[pa.intervened_var]
-        self._pa_intervened_var_idx = gc.name_to_idx(pa.intervened_var)
-
-        # 4. Candidates as positions within the component.
-        self._pa_candidates_component_positions = tuple(
-            tuple(self._pa_component_pos_of[v] for v in cand)
-            for cand in pa.parent_set_candidates
-        )
-
-        # 5. Learnable parameters: candidate Categorical + per-component-member
-        # Plackett-Luce scores. Init small random so the initial categorical
-        # is near-uniform.
-        n_cand = len(self._pa_candidates_component_positions)
-        n_comp = len(self._pa_component_var_indices)
+        # ---- 2. Per intervention variable: candidate logits + name list.
         scale = float(init_std) if init_std > 0 else 0.1
-        self.candidate_logits = nn.Parameter(scale * T.randn(n_cand))
-        self.intervention_order_logits = nn.Parameter(scale * T.randn(n_comp))
+        self.candidate_logits = nn.ParameterDict()
+        for x in pa.intervention_vars:
+            n_cand = max(1, len(pa.candidates_by_var[x]))
+            self.candidate_logits[x] = nn.Parameter(scale * T.randn(n_cand))
+
+        # ---- 3. Per intervention component: pre-compute every scenario
+        # (one per Cartesian combo of per-x candidate indices).
+        components_state = []
+        for comp in pa.intervention_components:
+            comp_nodes = sorted(comp, key=lambda v: gc.name_to_idx(v))
+            n_local = len(comp_nodes)
+            local_idx = {v: i for i, v in enumerate(comp_nodes)}
+            global_of_local = [gc.name_to_idx(v) for v in comp_nodes]
+
+            x_list = [v for v in pa.intervention_vars if v in comp]
+            cand_lists = [pa.candidates_by_var[x] for x in x_list]
+            n_cand_per_x = [max(1, len(c)) for c in cand_lists]
+
+            # Base PDAG with all '--' edges in this component.
+            edges_in_comp = pa.undirected_edges_in_component.get(comp, ())
+            base_P = np.zeros((n_local, n_local), dtype=np.int64)
+            for (a, b) in edges_in_comp:
+                ai, bi = local_idx[a], local_idx[b]
+                base_P[ai, bi] = 1
+                base_P[bi, ai] = 1
+
+            scenarios = {}
+            # Cartesian product of per-x candidate indices.
+            for combo in _it.product(*[range(n) for n in n_cand_per_x]):
+                P_local = base_P.copy()
+                # Apply each x's orientation: Pa(x) -> x and x -> non-Pa.
+                for x_idx_in_list, x in enumerate(x_list):
+                    cand_idx = combo[x_idx_in_list]
+                    cands = cand_lists[x_idx_in_list]
+                    chosen_names = cands[cand_idx] if cands else frozenset()
+                    chosen_local = {local_idx[v] for v in chosen_names}
+                    x_local = local_idx[x]
+                    for nbr_name in pa.neighbors_by_var[x]:
+                        nbr_local = local_idx[nbr_name]
+                        if nbr_local in chosen_local:
+                            P_local[x_local, nbr_local] = 0
+                        else:
+                            P_local[nbr_local, x_local] = 0
+                # Close + extend.
+                G = dor_tarsi(meek_closure(P_local))
+                # Convert to (global_i, global_j) edge list.
+                edges_gi_gj = []
+                for i in range(n_local):
+                    for j in range(n_local):
+                        if G[i, j] == 1 and G[j, i] == 0:
+                            edges_gi_gj.append((global_of_local[i], global_of_local[j]))
+                scenarios[combo] = tuple(edges_gi_gj)
+
+            components_state.append({
+                'x_list': tuple(x_list),
+                'scenarios': scenarios,
+            })
+        self._pa_intervention_components_state = components_state
 
     def edge_probs(self, detach=False):
         """Per-edge presence probability vector ``p_k`` over allowed edges.
@@ -341,23 +397,13 @@ class LearnableDAGAttentionMask(nn.Module):
         if self.parent_adj_mode:
             # Parent-adj: edge_logits are vestigial. The soft-penalty paths
             # (DAG / L1 / collider) are short-circuited to zero in this
-            # mode, so this heuristic value is only used by attention gates
-            # and validation logging. Always-present edges contribute 1.0;
-            # intervention-pair edges contribute their MARGINAL presence
-            # probability under (candidate Categorical, P-L order), which
-            # reduces to 0.5 for the symmetric init -- precise marginals
-            # require summing over candidates and order positions, not
-            # worth computing here.
-            device = self.candidate_logits.device
-            probs = T.zeros(self.num_edges, device=device, dtype=T.float32)
-            if self._pa_always_present_indices:
-                idx = T.tensor(self._pa_always_present_indices,
-                               device=device, dtype=T.long)
-                probs = probs.index_put((idx,), T.ones(len(idx), device=device))
-            for _, _, k_ab, k_ba in self._pa_intervention_pair_indices:
-                probs = probs.clone()
-                probs[k_ab] = 0.5
-                probs[k_ba] = 0.5
+            # mode, so this value is only used by attention gates and
+            # validation logging. Use 0.5 everywhere as a neutral default
+            # since precise marginals would require summing over per-x
+            # parent-set Categoricals and Dor-Tarsi tie-breaks.
+            device = next(iter(self.candidate_logits.parameters())).device if any(
+                True for _ in self.candidate_logits.parameters()) else T.device('cpu')
+            probs = 0.5 * T.ones(self.num_edges, device=device, dtype=T.float32)
             if detach:
                 return probs.detach()
             return probs
@@ -554,130 +600,54 @@ class LearnableDAGAttentionMask(nn.Module):
         return W_hard.detach(), log_prob_W, perm
 
     def _sample_hard_adjacency_parent_adj(self):
-        """Constrained sampler for the --parent-adj mode.
+        """Cached sampler for the --parent-adj mode.
 
-        Pipeline (per call):
-          1. Set every always-present edge to 1.
-          2. Sample one parent-set candidate from a Categorical over
-             ``self.candidate_logits``.
-          3. Sample a topological order over the intervention component
-             with the partial-order constraint
-               (chosen parents)  ->  intervened_var  ->  (other component members)
-             via constrained Plackett-Luce on ``self.intervention_order_logits``.
-          4. Orient each '--' intervention pair per the sampled order
-             (rank[a] < rank[b]  =>  a -> b).
+        Per call (NO Meek / Dor-Tarsi work at sample time -- all combos
+        were precomputed in ``_init_parent_adj_state``):
 
-        Returns ``(W_hard, log_prob_W, perm)`` matching the standard
-        sampler's interface. ``perm`` is a length-N identity list (the
-        constrained sampler does not produce a global permutation -- the
-        non-intervention edges already define the rest of the structure).
-        ``log_prob_W = log_prob(candidate) + log_prob(constrained order)``,
-        with gradient to ``candidate_logits`` and
-        ``intervention_order_logits`` only. ``edge_logits`` and
-        ``order_logits`` get no gradient in this mode.
+          1. Start W with the always-present edges (equiv '->' +
+             non-intervention Dor-Tarsi).
+          2. For each intervention component:
+               sample Pa(x) ~ Categorical(candidate_logits[x]) for each
+               x in this component (independently, in stable order);
+               look up the component's precomputed scenario for the
+               sampled (cand_idx_x_1, cand_idx_x_2, ...) tuple, write
+               those directed edges into W.
+               log_prob_W += sum_x log P(sampled Pa(x) | logits[x]).
+          3. Return (W, log_prob_W, identity_perm). Gradient flows to
+             candidate_logits[x] only.
         """
-        gc = self.graph_config
-        device = self.candidate_logits.device
+        # Best device guess: the first registered candidate Parameter.
+        try:
+            device = next(self.candidate_logits.parameters()).device
+        except StopIteration:
+            device = T.device('cpu')
         n = self.num_variables
         W = T.zeros((n, n), device=device, dtype=T.float32)
 
         # 1. Always-present edges.
-        for k in self._pa_always_present_indices:
-            s, d = gc.allowed_edges[k]
-            W[gc.name_to_idx(s), gc.name_to_idx(d)] = 1.0
+        for (si, di) in self._pa_always_edges:
+            W[si, di] = 1.0
 
-        # 2. Sample parent-set candidate.
-        cand_dist = T.distributions.Categorical(logits=self.candidate_logits)
-        cand_idx_t = cand_dist.sample()
-        log_prob_cand = cand_dist.log_prob(cand_idx_t)
-        chosen_parent_positions = set(
-            self._pa_candidates_component_positions[int(cand_idx_t.item())])
+        log_prob_W = T.zeros((), device=device)
 
-        # 3. Sample constrained Plackett-Luce order over the component.
-        # The partial order is derived per-edge from the intervention pairs:
-        #   * Each '--' edge incident to intervened_var with the other
-        #     endpoint in chosen_parents: that endpoint must precede
-        #     intervened_var (so the sampled direction is in -> intervened).
-        #   * Each '--' edge incident to intervened_var with the other
-        #     endpoint NOT in chosen_parents: that endpoint must follow
-        #     intervened_var (otherwise the candidate would not uniquely
-        #     determine intervened_var's parent set).
-        #   * '--' edges not touching intervened_var: no order constraint
-        #     from this rule. Their direction is whatever the sampled order
-        #     happens to give.
-        # Members of the component not touched by ANY constraint above are
-        # FREE to appear at any position in the order (including before the
-        # chosen parents).
-        n_comp = len(self._pa_component_var_indices)
-        intervened_pos = self._pa_intervened_position_in_component
-        non_chosen_connected = set()
-        for (a_name, b_name, _, _) in self._pa_intervention_pair_indices:
-            a_pos = self._pa_component_pos_of[a_name]
-            b_pos = self._pa_component_pos_of[b_name]
-            if a_pos == intervened_pos:
-                other = b_pos
-            elif b_pos == intervened_pos:
-                other = a_pos
-            else:
-                continue
-            if other not in chosen_parent_positions:
-                non_chosen_connected.add(other)
-
-        log_prob_order = self.intervention_order_logits.new_zeros(())
-        chosen_mask = T.zeros(n_comp, dtype=T.bool, device=device)
-        perm_positions = []
-
-        for _ in range(n_comp):
-            chosen_set = set(int(p) for p in T.nonzero(chosen_mask, as_tuple=False).flatten().tolist())
-            intervened_chosen = intervened_pos in chosen_set
-            all_parents_chosen = chosen_parent_positions.issubset(chosen_set)
-            eligible = set()
-            for p in range(n_comp):
-                if p in chosen_set:
+        # 2. Per intervention component: sample per-x candidate indices,
+        # look up the cached scenario.
+        for comp_state in self._pa_intervention_components_state:
+            chosen_indices = []
+            for x in comp_state['x_list']:
+                logits = self.candidate_logits[x]
+                if logits.numel() == 0:
+                    chosen_indices.append(0)
                     continue
-                if p == intervened_pos:
-                    # intervened_var: needs all chosen parents in first.
-                    if not all_parents_chosen:
-                        continue
-                elif p in non_chosen_connected:
-                    # Non-chosen, '--'-connected to intervened: needs
-                    # intervened in first (so the resulting edge points
-                    # OUT of intervened).
-                    if not intervened_chosen:
-                        continue
-                # Chosen parent / free position: always eligible.
-                eligible.add(p)
-            avail = T.zeros(n_comp, dtype=T.bool, device=device)
-            for p in eligible:
-                avail[p] = True
-            scores = self.intervention_order_logits.masked_fill(~avail, float('-inf'))
-            dist = T.distributions.Categorical(logits=scores)
-            choice = dist.sample()
-            log_prob_order = log_prob_order + dist.log_prob(choice)
-            perm_positions.append(int(choice.item()))
-            chosen_mask = chosen_mask.clone()
-            chosen_mask[int(choice.item())] = True
+                cand_dist = T.distributions.Categorical(logits=logits)
+                cand_idx_t = cand_dist.sample()
+                log_prob_W = log_prob_W + cand_dist.log_prob(cand_idx_t)
+                chosen_indices.append(int(cand_idx_t.item()))
+            edges = comp_state['scenarios'][tuple(chosen_indices)]
+            for (gi, gj) in edges:
+                W[gi, gj] = 1.0
 
-        rank_pos = {p: i for i, p in enumerate(perm_positions)}
-
-        # 4. Orient intervention '--' edges per the sampled order.
-        comp_names = self._pa_component_var_names
-        for (a_name, b_name, _k_ab, _k_ba) in self._pa_intervention_pair_indices:
-            a_pos = self._pa_component_pos_of[a_name]
-            b_pos = self._pa_component_pos_of[b_name]
-            a_idx = gc.name_to_idx(a_name)
-            b_idx = gc.name_to_idx(b_name)
-            if rank_pos[a_pos] < rank_pos[b_pos]:
-                W[a_idx, b_idx] = 1.0
-            else:
-                W[b_idx, a_idx] = 1.0
-
-        log_prob_W = log_prob_cand + log_prob_order
-        # Identity perm: the global topological order of barley is fixed
-        # by the always-present edges (a subset of the GT DAG); only the
-        # local intervention component orientations are sampled. Callers
-        # that consume `perm` (logging only, currently) get the trivial
-        # default.
         return W.detach(), log_prob_W, list(range(n))
 
     def project_adjacency_to_order(self, adjacency, order):
@@ -1450,6 +1420,19 @@ class PAGModel(nn.Module):
 
         ``do_values`` keys are variable indices; values are scalar (for v_size==1
         variables) or 1-D length-d tensors / iterables (for v_size==d variables).
+
+        LEVEL-PARALLEL OPTIMIZATION: under the gated-attention design, each
+        variable's logit depends only on its parents in the current DAG W
+        (cells in ``expanded_gate_matrix`` for non-edges are 0). So
+        variables sharing the same topological "level" (same max distance
+        from a root) are conditionally independent given their parents
+        AND can be sampled in PARALLEL from a single forward pass --
+        instead of one forward per variable.
+
+        Cost: depth(W) forwards instead of (num_vars - num_do).
+        For barley with ~6-level DAG that's ~6 forwards instead of 46 (~7x
+        speedup on the query path). For AR-head variables we still need
+        the inner d_v sequential forwards (no change there).
         """
         latents = self.sample_latents(sample_count, 1, device=device)
         values = T.zeros((sample_count, self.total_feature_dim), device=device)
@@ -1467,13 +1450,108 @@ class PAGModel(nn.Module):
                             var_idx, val_t.numel(), v_size))
                 values[:, slice_v] = val_t.reshape(1, v_size).expand(sample_count, -1)
 
-        update_order = self._build_confidence_order()
-        for var_idx in update_order:
-            if var_idx in do_values:
+        # Topological levels of W (mutilated for do-vars). do-vars are
+        # clamped at level 0 with no parents.
+        levels = self._compute_topological_levels(do_values)
+        for level_vars in levels:
+            # Variables to sample in this level (skip do-clamped).
+            level_sample = [v for v in level_vars if v not in do_values]
+            if not level_sample:
                 continue
-            self._sample_one_variable_inplace(var_idx, values, latents)
+
+            # AR-head variables can't be parallelized (coord-k depends on
+            # coord-(k-1) within the same variable). Split: parallel
+            # variables go through one forward; AR vars fall back to the
+            # original per-variable sampler.
+            ar_vars = [v for v in level_sample
+                       if isinstance(self.output_heads[v], ARHead)
+                       and self.v_sizes[v] > 1]
+            par_vars = [v for v in level_sample if v not in ar_vars]
+
+            if par_vars:
+                logits = self.forward(values, latents).squeeze(1)
+                for var_idx in par_vars:
+                    slice_v = self.var_slices[var_idx]
+                    values[:, slice_v] = self._sample_from_logits(logits[:, slice_v])
+            for var_idx in ar_vars:
+                self._sample_one_variable_inplace(var_idx, values, latents)
 
         return values
+
+    def _compute_topological_levels(self, do_values):
+        """Group variables by topological level under the current DAG.
+
+        Returns a list of lists; ``levels[k]`` contains variable indices
+        whose max distance from a root is ``k``. do-clamped vars are
+        treated as roots (their parents are mutilated by do-calculus).
+
+        Internal use by ``sample_interventional`` (parallel ancestral).
+
+        MEMOIZATION: under --parent-adj, the DAG W has only as many
+        distinct values as there are scenario combinations across
+        intervention components (e.g. barley = 4 x 3 = 12 unique W).
+        We hash W's bytes + do-key set and cache the level decomposition
+        the first time we see it. After warmup (12 calls) every lookup
+        is a dict get -- avoids the per-call CPU sync.
+        """
+        # Get the current observed adjacency. Convention: W[src, dst] != 0
+        # means src -> dst is present. So parents(i) = {j : W[j, i] != 0}.
+        W = self.mask_module.get_observed_adjacency().detach()
+        N = self.num_variables
+        do_key = tuple(sorted(do_values.keys()))
+
+        # Cache key: W bytes + do_key tuple. Bytes hash is stable across
+        # the same W matrix (binary 0/1 floats). Cache lives on self so
+        # it's per-model-instance (cleared automatically when the model
+        # is rebuilt). We bound the cache to avoid unbounded growth in
+        # exotic non-parent_adj usage paths.
+        if not hasattr(self, '_topo_levels_cache'):
+            self._topo_levels_cache = {}
+        # Compact key: small int hash of bytes -> tuple. Bytes can be
+        # large (48*48 = 2304 bytes); we use the buffer directly via
+        # tobytes() for a stable, fast key.
+        W_bytes = W.cpu().contiguous().numpy().tobytes()
+        cache_key = (W_bytes, do_key)
+        cached = self._topo_levels_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        do_set = set(do_values.keys())
+        import numpy as _np
+        W_cpu = _np.frombuffer(W_bytes, dtype=_np.float32).reshape(N, N)
+
+        # parents[i] = set of j with W[j, i] != 0, mutilated for do-vars.
+        parents = [set() for _ in range(N)]
+        for i in range(N):
+            if i in do_set:
+                continue   # mutilated: no parents
+            for j in range(N):
+                if i == j:
+                    continue
+                if W_cpu[j, i] > 0.5:
+                    parents[i].add(j)
+
+        levels = []
+        placed = set()
+        while len(placed) < N:
+            ready = [i for i in range(N)
+                     if i not in placed and parents[i].issubset(placed)]
+            if not ready:
+                # Impossible under --parent-adj (W is a hard DAG by
+                # construction); could only happen with a soft adjacency
+                # in legacy mode that has a cycle.
+                raise ValueError(
+                    "DAG cycle detected during topological-level computation."
+                    " Remaining vars: {}".format(sorted(set(range(N)) - placed)))
+            levels.append(ready)
+            placed.update(ready)
+
+        # Cap cache to avoid unbounded growth. 64 is plenty: parent_adj
+        # barley needs 12 entries; chain/backdoor/square need 1-3 each.
+        if len(self._topo_levels_cache) >= 64:
+            self._topo_levels_cache.clear()
+        self._topo_levels_cache[cache_key] = levels
+        return levels
 
     def _sample_one_variable_inplace(self, var_idx, values, latents):
         """Sample variable ``var_idx`` into ``values`` (in place).

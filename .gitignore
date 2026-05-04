@@ -147,4 +147,8 @@ logs/
 # files).
 dat/paper_bound_datasets
 dat/barley
+dat/barley-multi
 dat/high-dim
+
+# Local-only experimental scripts (not for tracking).
+scripts/barley/run_post_freeze_max_big.sh
