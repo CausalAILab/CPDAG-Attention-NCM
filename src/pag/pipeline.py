@@ -5,7 +5,10 @@ import pytorch_lightning as pl
 import torch as T
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader
-from pytorch_lightning.utilities.rank_zero import rank_zero_info
+try:
+    from pytorch_lightning.utilities.rank_zero import rank_zero_info
+except ModuleNotFoundError:
+    from pytorch_lightning.utilities.distributed import rank_zero_info
 import numpy as np
 import pandas as pd
 

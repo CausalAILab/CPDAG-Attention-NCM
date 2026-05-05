@@ -4,7 +4,10 @@ import os
 
 import pytorch_lightning as pl
 import torch as T
-from pytorch_lightning.utilities.rank_zero import rank_zero_info
+try:
+    from pytorch_lightning.utilities.rank_zero import rank_zero_info
+except ModuleNotFoundError:
+    from pytorch_lightning.utilities.distributed import rank_zero_info
 
 from src.lightning_compat import configure_trainer_gpu_by_index
 from src.pag import PAGPipeline, load_binary_table, load_paper_bound_dataset, make_synthetic_binary_table
