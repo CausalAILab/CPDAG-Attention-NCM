@@ -650,6 +650,30 @@ class LearnableDAGAttentionMask(nn.Module):
 
         return W.detach(), log_prob_W, list(range(n))
 
+    def map_hard_adjacency_parent_adj(self):
+        """Zero-temperature counterpart of the --parent-adj sampler.
+
+        Same construction as ``_sample_hard_adjacency_parent_adj`` but
+        takes argmax Pa(x) under ``candidate_logits[x]`` instead of a draw.
+        """
+        try:
+            device = next(self.candidate_logits.parameters()).device
+        except StopIteration:
+            device = T.device('cpu')
+        n = self.num_variables
+        W = T.zeros((n, n), device=device, dtype=T.float32)
+        for (si, di) in self._pa_always_edges:
+            W[si, di] = 1.0
+        for comp_state in self._pa_intervention_components_state:
+            chosen_indices = []
+            for x in comp_state['x_list']:
+                logits = self.candidate_logits[x]
+                chosen_indices.append(
+                    int(T.argmax(logits.detach()).item()) if logits.numel() else 0)
+            for (gi, gj) in comp_state['scenarios'][tuple(chosen_indices)]:
+                W[gi, gj] = 1.0
+        return W
+
     def project_adjacency_to_order(self, adjacency, order):
         """Zero out every adjacency entry whose source is *after* its target."""
         if len(order) != self.num_variables:

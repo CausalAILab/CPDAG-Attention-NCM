@@ -519,6 +519,10 @@ def _v_sizes_from_dim(graph_name, dim):
     data.py:271 path treated W as scalar).
     """
     cfg = get_graph_config(graph_name)
+    if cfg.high_dim_variables is not None:
+        # Graph declares its own d-dim variables (e.g. genes: I_1, I_2).
+        return {v: int(dim) if v in cfg.high_dim_variables else 1
+                for v in cfg.variable_names}
     return {v: 1 if v in {'X', 'Y'} else int(dim) for v in cfg.variable_names}
 
 
@@ -822,7 +826,8 @@ def load_dataset(args, trial_idx):
 
 def make_trainer(output_dir, monitor, max_epochs, patience, gpu, fast_dev_run,
                  gradient_clip_val, gradient_clip_algorithm,
-                 check_val_every_n_epoch=1, log_every_n_steps=1):
+                 check_val_every_n_epoch=1, log_every_n_steps=1,
+                 post_freeze_monitor='val_post_freeze_exact_kl'):
     class PostFreezeExactCheckpoint(pl.Callback):
         def __init__(self, dirpath, monitor='val_post_freeze_exact_kl', filename='best-post-freeze-exact.ckpt'):
             super().__init__()
@@ -910,6 +915,7 @@ def make_trainer(output_dir, monitor, max_epochs, patience, gpu, fast_dev_run,
     if monitor != 'train_loss':
         post_freeze_exact_checkpoint = PostFreezeExactCheckpoint(
             dirpath=os.path.join(output_dir, 'checkpoints'),
+            monitor=post_freeze_monitor,
         )
         callbacks.append(post_freeze_exact_checkpoint)
 
@@ -1001,6 +1007,10 @@ def _run_single_direction(args, direction, train_data, val_data, variable_names,
         gradient_clip_algorithm=args.gradient_clip_algorithm,
         check_val_every_n_epoch=args.check_val_every_n_epoch,
         log_every_n_steps=args.log_every_n_steps,
+        # Without the joint table there is no exact KL, so the post-freeze
+        # checkpoint tracks the same metric as best.ckpt.
+        post_freeze_monitor=(monitor if ground_truth_prob_table is None
+                             else 'val_post_freeze_exact_kl'),
     )
 
     print("=== Trial {} rerun {} direction={} ({}/{}) ===".format(
@@ -1102,8 +1112,14 @@ def _run_single_direction(args, direction, train_data, val_data, variable_names,
 
     # --- finalvalidation_result.json from best.ckpt ---
     final_val_metrics = None
+    # Without the joint table best.ckpt is picked on NLL over ALL epochs and
+    # may predate the freeze, i.e. hold no committed DAG to evaluate the
+    # query under. Report the best post-freeze checkpoint in that case.
+    if ground_truth_prob_table is None and best_post_freeze_exact_path:
+        best_path = best_post_freeze_exact_path
     if best_path:
-        final_val_metrics, final_query_metrics = _load_and_validate(best_path, 'best.ckpt')
+        final_val_metrics, final_query_metrics = _load_and_validate(
+            best_path, os.path.basename(best_path))
     else:
         final_query_metrics = {key: None for key in query_metric_keys}
         for k in ['val_sample_kl', 'val_exact_kl', 'val_exact_total_mass',
@@ -1123,7 +1139,8 @@ def _run_single_direction(args, direction, train_data, val_data, variable_names,
         'data_seed': int(get_data_seed(args, trial_idx)),
         'num_variables': int(train_data.shape[1]),
         'variable_names': variable_names,
-        'ground_truth_prob_table': ground_truth_prob_table.to_dict(orient='records'),
+        'ground_truth_prob_table': (None if ground_truth_prob_table is None
+                                    else ground_truth_prob_table.to_dict(orient='records')),
         'query_direction': direction,
         'initial_adjacency_matrix': model.initial_adjacency.tolist(),
         'best_checkpoint': best_path,
@@ -1320,6 +1337,18 @@ def main():
         rank_zero_info(
             "[barley] auto-routing --paper-bound-dataset-root -> {}".format(
                 barley_root))
+    # --parent-adj samples Pa(x) only for the graph's intervention_vars, so
+    # the query must intervene on exactly those (e.g. 'genes_dox' pairs
+    # with --query-do X=...); any other do-variable would be evaluated
+    # under an arbitrary fixed orientation.
+    if args.parent_adj and args.query_do:
+        pa_cfg = get_graph_config(args.graph).parent_adj_config
+        do_names = set(_parse_named_var_val_pairs(args.query_do))
+        if pa_cfg is not None and do_names != set(pa_cfg.intervention_vars):
+            raise ValueError(
+                "--query-do intervenes on {} but graph '{}' samples parent sets"
+                " for {}.".format(sorted(do_names), args.graph,
+                                  list(pa_cfg.intervention_vars)))
     trial_indices = get_trial_indices(args)
     total_trials = len(trial_indices)
     failed = []

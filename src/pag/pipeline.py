@@ -640,6 +640,22 @@ class PAGPipeline(pl.LightningModule):
                 order = self.model._build_confidence_order()
                 return W, order
 
+            if getattr(mod, 'parent_adj_mode', False):
+                # --parent-adj: the learned structure lives in
+                # candidate_logits; order_logits / edge_logits are vestigial
+                # (never trained), so the generic decode below would return
+                # an arbitrary DAG.
+                W = mod.map_hard_adjacency_parent_adj()
+                order, remaining = [], set(range(n))
+                while remaining:
+                    ready = sorted(i for i in remaining
+                                   if not any(W[j, i] > 0.5 for j in remaining))
+                    if not ready:
+                        raise ValueError("parent-adj MAP adjacency is not a DAG.")
+                    order.extend(ready)
+                    remaining.difference_update(ready)
+                return W, order
+
             reinforce_active = (
                 self.struct_grad == 'reinforce'
                 and getattr(mod, 'order_logits', None) is not None
@@ -1424,7 +1440,10 @@ class PAGPipeline(pl.LightningModule):
         )
         match = T.ones(samples.shape[0], dtype=T.bool, device=samples.device)
         for idx, val in self.query_target_values.items():
-            match = match & (samples[:, idx] == val)
+            # Variable index -> column offset: they differ as soon as a
+            # high-dim variable precedes the target (e.g. genes: I_1 before R).
+            col = self.model.var_slices[idx].start
+            match = match & (samples[:, col] == val)
         return float(match.float().mean().cpu())
 
     @staticmethod
@@ -2144,6 +2163,21 @@ class PAGPipeline(pl.LightningModule):
             # used as a model-selection metric (the user wants val_nll
             # for that). It catches gross marginal-fit failures but is
             # blind to joint-correlation mismatches.
+            # Query estimate under the committed DAG. Only meaningful once
+            # frozen: before that the stored adjacency is not a sampled DAG.
+            # (Checked on the mask buffer, which follows a loaded checkpoint.)
+            if self.model.mask_module._uses_hard_observed_adjacency():
+                sampled_query_prob = self._sample_interventional_query_prob()
+                if sampled_query_prob is not None:
+                    self.log('val_sampled_query_prob', sampled_query_prob,
+                             prog_bar=False, on_step=False, on_epoch=True)
+                    self._validation_events.append(
+                        "sampled_query_prob={:.6f}".format(sampled_query_prob))
+            if self.query_bounds is not None:
+                self.log('val_gt_query_min', self.query_bounds['lower'],
+                         prog_bar=False, on_step=False, on_epoch=True)
+                self.log('val_gt_query_max', self.query_bounds['upper'],
+                         prog_bar=False, on_step=False, on_epoch=True)
             if self._validation_events:
                 rank_zero_info("=== validation epoch {} summary ===\n{}".format(
                     epoch_idx, "\n".join(self._validation_events)))

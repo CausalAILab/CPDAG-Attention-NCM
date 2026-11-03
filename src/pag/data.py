@@ -219,6 +219,13 @@ def _load_dict_binary_table(dat, preferred_columns=None):
     return table.float(), [str(col) for col in columns]
 
 
+def _dataset_name(graph_name):
+    """On-disk dataset name for a graph (several configs may share one)."""
+    if is_supported_graph(graph_name):
+        return get_graph_config(graph_name).dataset_name
+    return graph_name
+
+
 def _load_paper_bound_data_file(dataset_dir, graph_name):
     # Look up the graph's canonical variable_names so that dict-shaped data
     # files (which have one tensor per variable) get loaded with columns in
@@ -230,7 +237,7 @@ def _load_paper_bound_data_file(dataset_dir, graph_name):
     else:
         preferred_columns = None
     candidates = [
-        "{}_dat.th".format(graph_name),
+        "{}_dat.th".format(_dataset_name(graph_name)),
         "data.pt", "data.pth", "data.csv", "data.npy", "data.npz",
         "dat.pt", "dat.pth", "dat.th",
     ]
@@ -324,6 +331,7 @@ def _resolve_paper_bound_dir(root, graph_name, num_rows, dim, trial_index):
     clear error listing what was searched.
     """
     import glob
+    graph_name = _dataset_name(graph_name)
     canonical = os.path.join(
         root,
         "graph={}-n_samples={}-dim={}-trial_index={}".format(
@@ -874,7 +882,7 @@ def load_paper_bound_ground_truth(num_rows, graph_name, trial_index,
         return None
 
     candidates = [
-        "{}_ground_truth_bounds.json".format(graph_name),
+        "{}_ground_truth_bounds.json".format(_dataset_name(graph_name)),
         "ground_truth_bounds.json",
     ]
     payload = None

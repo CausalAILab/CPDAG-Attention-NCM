@@ -1,0 +1,23 @@
+<NODES>
+I_1
+X
+Y
+Z
+I_2
+R
+
+<EDGES>
+I_1 -> X
+I_1 -> Y
+I_1 -> Z
+I_1 -> I_2
+X -> I_2
+Y -> I_2
+Z -> I_2
+I_2 -> R
+X -> R
+Y -> R
+Z -> R
+X -- Y
+Y -- Z
+X -- Z

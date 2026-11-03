@@ -503,10 +503,27 @@ class GraphConfig:
         adjustment_variables=None,
         include_marginal_in_bounds=False,
         parent_adj_config=None,
+        dataset_name=None,
+        high_dim_variables=None,
     ):
         self.name = str(name)
+        # Name used to locate dataset folders / files on disk. Defaults to
+        # the graph name; several configs can share one dataset (e.g. the
+        # per-gene 'genes_do*' configs all load 'graph=genes-...').
+        self.dataset_name = str(dataset_name) if dataset_name is not None else self.name
         self.variable_names = [str(v).upper() for v in variable_names]
         self._name_to_idx = {v: i for i, v in enumerate(self.variable_names)}
+        # Variables that become d-dim under --dim d. None keeps the legacy
+        # convention (X and Y scalar, everything else d-dim).
+        if high_dim_variables is None:
+            self.high_dim_variables = None
+        else:
+            self.high_dim_variables = tuple(str(v).upper() for v in high_dim_variables)
+            for v in self.high_dim_variables:
+                if v not in self._name_to_idx:
+                    raise ValueError(
+                        "high_dim_variables entry '{}' is not in variable_names {}.".format(
+                            v, self.variable_names))
         self.allowed_edges = [self._normalize_edge(e) for e in allowed_edges]
         if len(set(self.allowed_edges)) != len(self.allowed_edges):
             raise ValueError("allowed_edges has duplicates: {}".format(self.allowed_edges))
@@ -877,31 +894,33 @@ GRAPH_CONFIGS = {
 }
 
 
-def _build_barley_graph_config():
-    """Build the barley GraphConfig by parsing dat/cg/barley_equiv.cg.
+def _build_parent_adj_graph_config(name, intervention_vars, equiv_name=None,
+                                   bound_kind='conditional',
+                                   high_dim_variables=None):
+    """Build a --parent-adj GraphConfig by parsing ``dat/cg/{equiv_name}_equiv.cg``.
 
-    Uses the new --parent-adj scheme: chain components are computed,
-    intervention components carry per-x parent-set candidates, and
-    non-intervention components are pre-extended with Dor-Tarsi (no GT
-    peek). Done at module import time; if the equiv file is missing this
-    function returns None and ``get_graph_config('barley')`` raises a
-    clear error when first requested.
+    Chain components are computed, intervention components carry per-x
+    parent-set candidates, and non-intervention components are
+    pre-extended with Dor-Tarsi (no GT peek). ``equiv_name`` defaults to
+    ``name``; when it differs, the config loads its datasets under
+    ``equiv_name`` too (several configs sharing one graph file / dataset,
+    differing only in the intervention variable). Returns None if the
+    equiv file is missing, so ``get_graph_config(name)`` raises a clear
+    error when first requested.
     """
+    equiv_name = name if equiv_name is None else equiv_name
     base = _cg_dir()
-    equiv_path = os.path.join(base, "barley_equiv.cg")
+    equiv_path = os.path.join(base, "{}_equiv.cg".format(equiv_name))
     if not os.path.isfile(equiv_path):
         return None
 
     eq_nodes, eq_directed, eq_undirected = read_equiv_cg(equiv_path)
 
-    # Default barley experiment: joint intervention on 'sort' and
-    # 'saatid' (matches the metadata shipped in dat/barley-multi, where
-    # bound_do = {sort=0, saatid=0}). Pa(x) candidates are auto-enumerated
-    # over the MEC -- no manual whitelist -- so the sampler covers every
-    # valid orientation choice.
+    # Pa(x) candidates are auto-enumerated over the MEC -- no manual
+    # whitelist -- so the sampler covers every valid orientation choice.
     parent_adj = build_parent_adj_config(
-        graph_name='barley',
-        intervention_vars=['sort', 'saatid'],
+        graph_name=equiv_name,
+        intervention_vars=intervention_vars,
         candidates_by_var=None,
         cg_dir=base,
     )
@@ -979,20 +998,50 @@ def _build_barley_graph_config():
     fixed = fixed_unique
 
     return GraphConfig(
-        name='barley',
+        name=name,
         variable_names=eq_nodes,
         allowed_edges=allowed,
         fixed_dag_edges=fixed,
-        # Bound semantics for barley match the metadata shipped with the
-        # high-dim trial folders: do(sort) -> protein, conditional bound.
-        bound_kind='conditional',
+        bound_kind=bound_kind,
         parent_adj_config=parent_adj,
+        dataset_name=equiv_name,
+        high_dim_variables=high_dim_variables,
     )
+
+
+def _build_barley_graph_config():
+    # Default barley experiment: joint intervention on 'sort' and
+    # 'saatid' (matches the metadata shipped in dat/barley-multi, where
+    # bound_do = {sort=0, saatid=0}). Bound semantics match the metadata
+    # shipped with the high-dim trial folders: do(sort) -> protein,
+    # conditional bound.
+    return _build_parent_adj_graph_config(
+        'barley', intervention_vars=['sort', 'saatid'], bound_kind='conditional')
 
 
 _barley_cfg = _build_barley_graph_config()
 if _barley_cfg is not None:
     GRAPH_CONFIGS['barley'] = _barley_cfg
+
+
+# 'genes': I_1 -> {X, Y, Z} -> I_2 -> R with an unoriented X -- Y -- Z
+# triangle (dat/cg/genes_equiv.cg). One config per intervened gene, all
+# sharing the 'genes' dataset: the --parent-adj sampler draws Pa(x) for
+# the single intervention variable, so 'genes_dox' pairs with
+# --query-do X=..., 'genes_doy' with Y=..., 'genes_doz' with Z=....
+# Listing all three genes in one config would be a JOINT do (barley
+# style) and would sample mutually inconsistent parent sets.
+# Under --dim d only I_1 and I_2 are d-dim; genes and R stay scalar.
+# Ground-truth bounds come from the dataset's metadata file.
+for _gene in ('X', 'Y', 'Z'):
+    _genes_cfg = _build_parent_adj_graph_config(
+        'genes_do{}'.format(_gene.lower()),
+        intervention_vars=[_gene],
+        equiv_name='genes',
+        high_dim_variables=['I_1', 'I_2'],
+    )
+    if _genes_cfg is not None:
+        GRAPH_CONFIGS[_genes_cfg.name] = _genes_cfg
 
 
 def is_supported_graph(name):
