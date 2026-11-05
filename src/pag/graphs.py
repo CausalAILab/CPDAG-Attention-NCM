@@ -49,6 +49,7 @@ Conventions
   collider_penalty term adds ``(1 - adj[p1, mid] * adj[p2, mid])`` per
   triple, pushing the model to include the collider.
 """
+import itertools
 import os
 import re
 
@@ -1027,21 +1028,22 @@ if _barley_cfg is not None:
 # 'genes': I_1 -> {X, Y, Z} -> I_2 -> R with an unoriented X -- Y -- Z
 # triangle (dat/cg/genes_equiv.cg). One config per intervened gene, all
 # sharing the 'genes' dataset: the --parent-adj sampler draws Pa(x) for
-# the single intervention variable, so 'genes_dox' pairs with
-# --query-do X=..., 'genes_doy' with Y=..., 'genes_doz' with Z=....
-# Listing all three genes in one config would be a JOINT do (barley
-# style) and would sample mutually inconsistent parent sets.
+# the intervened gene(s), so 'genes_dox' pairs with --query-do X=...,
+# 'genes_doy' with Y=..., 'genes_doz' with Z=....
 # Under --dim d only I_1 and I_2 are d-dim; genes and R stay scalar.
 # Ground-truth bounds come from the dataset's metadata file.
-for _gene in ('X', 'Y', 'Z'):
-    _genes_cfg = _build_parent_adj_graph_config(
-        'genes_do{}'.format(_gene.lower()),
-        intervention_vars=[_gene],
-        equiv_name='genes',
-        high_dim_variables=['I_1', 'I_2'],
-    )
-    if _genes_cfg is not None:
-        GRAPH_CONFIGS[_genes_cfg.name] = _genes_cfg
+# Joint interventions get their own configs too: 'genes_doxz' pairs with
+# --query-do X=...,Z=..., 'genes_doxyz' with all three.
+for _r in (1, 2, 3):
+    for _set in itertools.combinations(('X', 'Y', 'Z'), _r):
+        _genes_cfg = _build_parent_adj_graph_config(
+            'genes_do{}'.format(''.join(_set).lower()),
+            intervention_vars=list(_set),
+            equiv_name='genes',
+            high_dim_variables=['I_1', 'I_2'],
+        )
+        if _genes_cfg is not None:
+            GRAPH_CONFIGS[_genes_cfg.name] = _genes_cfg
 
 
 def is_supported_graph(name):

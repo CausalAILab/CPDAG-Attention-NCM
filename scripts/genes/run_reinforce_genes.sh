@@ -33,7 +33,7 @@
 set -euxo pipefail
 
 REGIME="${REGIME:-identifiable}"  # 'identifiable' or 'ambiguous'
-GENES="${GENES:-X Y Z}"           # genes to intervene on, one run each
+GENES="${GENES:-X Y Z}"           # gene sets to force on, one run each: X Y Z XY XZ YZ XYZ
 EXP_NAME="${EXP_NAME:-reinforce_genes_${REGIME}}"
 TRIAL="${TRIAL:-3}"               # trial count or list, e.g. '[0]'
 RERUN="${RERUN:-1}"
@@ -67,6 +67,7 @@ mkdir -p logs
 
 for GENE in ${GENES}; do
   gene_lc="$(echo "${GENE}" | tr '[:upper:]' '[:lower:]')"
+  do_spec="$(echo "${GENE}" | sed -E 's/(.)/\1=1,/g; s/,$//')"   # XZ -> X=1,Z=1
 
   args=(
     # --- data: genes dataset, n_samples=100000, I_1 / I_2 are DIM-dim.
@@ -101,7 +102,7 @@ for GENE in ${GENES}; do
 
     # --- query: P(R=1 | do(gene=1)), sampled estimator.
     --query-loss-mode sampled --query-sampled-n 4000
-    --query-do "${GENE}=1" --query-target R=1 --query-direction "${QUERY_DIRECTION}"
+    --query-do "${do_spec}" --query-target R=1 --query-direction "${QUERY_DIRECTION}"
 
     --pre-freeze-lam-mode dual --post-freeze-lam-mode schedule
     --query-lam-init 10.0 --query-lam-lr 0.5 --query-lam-cap 15.0 --query-lam-floor 0.01

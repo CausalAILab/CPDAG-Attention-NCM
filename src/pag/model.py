@@ -35,6 +35,9 @@ class SimpleMLP(nn.Module):
         return self.net(x)
 
 
+from itertools import combinations as _it_combinations
+
+
 class LearnableDAGAttentionMask(nn.Module):
     """Graph-agnostic learnable adjacency mask.
 
@@ -294,12 +297,14 @@ class LearnableDAGAttentionMask(nn.Module):
         self._pa_always_edges = tuple(
             (gc.name_to_idx(s), gc.name_to_idx(d)) for (s, d) in always_present)
 
-        # ---- 2. Per intervention variable: candidate logits + name list.
+        # ---- 2. Candidate logits. A component with ONE intervention variable
+        # gets a Categorical over Pa(x) (keyed by x). A component with several
+        # (a joint do inside one chain component) gets one Categorical over the
+        # jointly consistent parent-set combinations (keyed 'x1__x2__...'):
+        # sampling each Pa(x) independently could orient an edge between two
+        # intervened variables both ways, or close a cycle.
         scale = float(init_std) if init_std > 0 else 0.1
         self.candidate_logits = nn.ParameterDict()
-        for x in pa.intervention_vars:
-            n_cand = max(1, len(pa.candidates_by_var[x]))
-            self.candidate_logits[x] = nn.Parameter(scale * T.randn(n_cand))
 
         # ---- 3. Per intervention component: pre-compute every scenario
         # (one per Cartesian combo of per-x candidate indices).
@@ -325,6 +330,9 @@ class LearnableDAGAttentionMask(nn.Module):
             scenarios = {}
             # Cartesian product of per-x candidate indices.
             for combo in _it.product(*[range(n) for n in n_cand_per_x]):
+                if len(x_list) > 1 and not self._pa_combo_consistent(
+                        x_list, combo, cand_lists, pa.neighbors_by_var):
+                    continue
                 P_local = base_P.copy()
                 # Apply each x's orientation: Pa(x) -> x and x -> non-Pa.
                 for x_idx_in_list, x in enumerate(x_list):
@@ -339,21 +347,61 @@ class LearnableDAGAttentionMask(nn.Module):
                             P_local[x_local, nbr_local] = 0
                         else:
                             P_local[nbr_local, x_local] = 0
-                # Close + extend.
-                G = dor_tarsi(meek_closure(P_local))
+                # Close + extend. A joint combination that closes a cycle among
+                # the intervened variables has no DAG extension; drop it.
+                try:
+                    G = dor_tarsi(meek_closure(P_local))
+                except ValueError:
+                    if len(x_list) > 1:
+                        continue
+                    raise
                 # Convert to (global_i, global_j) edge list.
                 edges_gi_gj = []
                 for i in range(n_local):
                     for j in range(n_local):
                         if G[i, j] == 1 and G[j, i] == 0:
                             edges_gi_gj.append((global_of_local[i], global_of_local[j]))
+                if len(x_list) > 1 and not self._pa_is_acyclic(G):
+                    continue
                 scenarios[combo] = tuple(edges_gi_gj)
 
-            components_state.append({
-                'x_list': tuple(x_list),
-                'scenarios': scenarios,
-            })
+            state = {'x_list': tuple(x_list), 'scenarios': scenarios}
+            if len(x_list) == 1:
+                self.candidate_logits[x_list[0]] = nn.Parameter(scale * T.randn(n_cand_per_x[0]))
+            else:
+                if not scenarios:
+                    raise ValueError(
+                        "no consistent parent-set combination for joint intervention on {}".format(x_list))
+                state['joint_key'] = '__'.join(x_list)
+                state['combos'] = tuple(sorted(scenarios))
+                self.candidate_logits[state['joint_key']] = nn.Parameter(
+                    scale * T.randn(len(state['combos'])))
+            components_state.append(state)
         self._pa_intervention_components_state = components_state
+
+    @staticmethod
+    def _pa_combo_consistent(x_list, combo, cand_lists, neighbors_by_var):
+        """Two intervened neighbours must agree on the direction of their edge."""
+        chosen = {x: cand_lists[k][combo[k]] if cand_lists[k] else frozenset()
+                  for k, x in enumerate(x_list)}
+        for a, b in _it_combinations(x_list, 2):
+            if b not in neighbors_by_var[a]:
+                continue
+            if (b in chosen[a]) == (a in chosen[b]):   # both or neither claim the other as parent
+                return False
+        return True
+
+    @staticmethod
+    def _pa_is_acyclic(G):
+        import numpy as np
+        A = (np.asarray(G) == 1) & (np.asarray(G).T == 0)
+        remaining = set(range(A.shape[0]))
+        while remaining:
+            sinks = [i for i in remaining if not any(A[i, j] for j in remaining)]
+            if not sinks:
+                return False
+            remaining.difference_update(sinks)
+        return True
 
     def edge_probs(self, detach=False):
         """Per-edge presence probability vector ``p_k`` over allowed edges.
@@ -634,6 +682,14 @@ class LearnableDAGAttentionMask(nn.Module):
         # 2. Per intervention component: sample per-x candidate indices,
         # look up the cached scenario.
         for comp_state in self._pa_intervention_components_state:
+            if 'joint_key' in comp_state:
+                dist = T.distributions.Categorical(logits=self.candidate_logits[comp_state['joint_key']])
+                idx_t = dist.sample()
+                log_prob_W = log_prob_W + dist.log_prob(idx_t)
+                edges = comp_state['scenarios'][comp_state['combos'][int(idx_t.item())]]
+                for (gi, gj) in edges:
+                    W[gi, gj] = 1.0
+                continue
             chosen_indices = []
             for x in comp_state['x_list']:
                 logits = self.candidate_logits[x]
@@ -665,12 +721,15 @@ class LearnableDAGAttentionMask(nn.Module):
         for (si, di) in self._pa_always_edges:
             W[si, di] = 1.0
         for comp_state in self._pa_intervention_components_state:
-            chosen_indices = []
-            for x in comp_state['x_list']:
-                logits = self.candidate_logits[x]
-                chosen_indices.append(
-                    int(T.argmax(logits.detach()).item()) if logits.numel() else 0)
-            for (gi, gj) in comp_state['scenarios'][tuple(chosen_indices)]:
+            if 'joint_key' in comp_state:
+                k = int(T.argmax(self.candidate_logits[comp_state['joint_key']].detach()).item())
+                combo = comp_state['combos'][k]
+            else:
+                combo = tuple(
+                    int(T.argmax(self.candidate_logits[x].detach()).item())
+                    if self.candidate_logits[x].numel() else 0
+                    for x in comp_state['x_list'])
+            for (gi, gj) in comp_state['scenarios'][combo]:
                 W[gi, gj] = 1.0
         return W
 

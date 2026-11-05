@@ -162,3 +162,6 @@ dat/mnist_raw
 
 # Generated colour MNIST genes datasets (scripts/genes/make_color_dataset.py).
 dat/genes_color
+
+# Encoded image datasets (scripts/genes/encode_images.py).
+dat/genes_color_code*
