@@ -1,48 +1,48 @@
 #!/usr/bin/env bash
 
-# REINFORCE parent-set learning on the synthetic 'genes' graph (dim=8).
+# Train the attention E-NCM on the genes graph: one maximising and one
+# minimising model for P(R=1 | do(S=1)) per gene set S in GENES.
 #
-#   I_1 -> {X, Y, Z} -> I_2 -> R,   X -- Y -- Z unoriented   (dat/cg/genes_equiv.cg)
-#   v_sizes = {I_1: 8, X: 1, Y: 1, Z: 1, I_2: 8, R: 1}
+#   I_1 -> {X, Y, Z} -> I_2 -> R,  I_1 -> I_2,  X -- Y -- Z unoriented
+#   (dat/cg/genes_equiv.cg; X, Y, Z -> R are allowed and must be learned away)
 #
-# Question: which gene, when switched on, makes R good most often?
-# For each gene g in GENES this trains a maximize and a minimize model
-# for P(R=1 | do(g=1)), giving one interval per gene. A gene is the
-# answer if its interval lies above the other two.
+# Usually called by run_color_experiment.sh, which sets DATA_ROOT to the
+# encoded images (encode_images.py), DIM to the code width, AR_HEAD=1 and
+# NLL_TARGET=none. On its own, the defaults train on the legacy binary data
+# of legacy/make_dataset.py (dat/genes/<REGIME>).
 #
-# Sampler: --parent-adj on graph genes_do{x,y,z} draws Pa(g) from the
-# four subsets of the other two genes; the rest of the triangle is
-# completed by Meek + Dor-Tarsi. The mask also allows X/Y/Z -> R, so
-# "genes act only through I_2" has to be learned from the data.
+# Structure: --parent-adj on graph genes_do<set> samples the parent sets of
+# the intervened genes within the triangle (4 outcomes for one gene, 6 for
+# two or three); Meek's rules + Dor-Tarsi complete the rest.
 #
-# Data: generate once with
-#   python scripts/genes/make_dataset.py
-# which writes dat/genes/{identifiable,ambiguous}/ with exact ground-truth
-# bounds (parent adjustment) in genes_ground_truth_bounds.json.
+# Seeds: the dataset is read from disk (TRIAL picks trial_index=<t>). Each
+# run uses seed = --seed (0) + trial * RERUN + rerun; it drives the 90/10
+# train/val split, initialisation, batches and structure sampling. RERUN=3
+# with --skip-existing adds reruns 1 and 2 next to an existing rerun 0.
 #
-# Model flags mirror scripts/backdoor/run_reinforce_backdoor_dim8.sh;
-# sampler / freeze / query-estimator flags mirror
-# scripts/barley/run_reinforce_barley.sh. 18 free coords -> the query is
-# estimated by ancestral sampling, not enumeration.
+# Outputs: out/<EXP_NAME>/genes_do<set>/trial=<t>/<rerun>/
+#   finalvalidation_result.json   max_* / min_* keys: learned bounds, frozen masks
+#   maximize/, minimize/          per-direction checkpoints and histories
 #
 # Usage:
-#   bash scripts/genes/run_reinforce_genes.sh
-#   REGIME=ambiguous GENES="X" GPU=5 bash scripts/genes/run_reinforce_genes.sh
-# Summarise with: python scripts/genes/summarize.py out/<EXP_NAME>
+#   GENES="X XZ" DATA_ROOT=... DIM=16 AR_HEAD=1 NLL_TARGET=none GPU=6 bash scripts/genes/run_reinforce_genes.sh
+# Evaluate with: python scripts/genes/evaluate.py <dataset_dir> out/<EXP_NAME>
 
 set -euxo pipefail
 
-REGIME="${REGIME:-identifiable}"  # 'identifiable' or 'ambiguous'
+REGIME="${REGIME:-identifiable}"  # legacy binary data only (ignored when DATA_ROOT is set)
 GENES="${GENES:-X Y Z}"           # gene sets to force on, one run each: X Y Z XY XZ YZ XYZ
 EXP_NAME="${EXP_NAME:-reinforce_genes_${REGIME}}"
 TRIAL="${TRIAL:-3}"               # trial count or list, e.g. '[0]'
-RERUN="${RERUN:-1}"
+RERUN="${RERUN:-1}"               # training seeds per trial (see "Seeds" above)
 QUERY_DIRECTION="${QUERY_DIRECTION:-both}"  # 'maximize', 'minimize', or 'both'
 AR_HEAD="${AR_HEAD:-0}"           # set to 1 to enable MADE-style AR head on I_1 / I_2
+MECHANISM="${MECHANISM:-attention}"  # parent aggregation: 'attention' or 'mlp' (NCM-style ablation)
+MIXER_HIDDEN_DIM="${MIXER_HIDDEN_DIM:-}"  # --mixer-hidden-dim for MECHANISM=mlp (default embed-dim)
 MAX_EPOCHS="${MAX_EPOCHS:-600}"
 FREEZE_MIN_EPOCHS="${FREEZE_MIN_EPOCHS:-150}"
 POST_FREEZE_EPOCHS="${POST_FREEZE_EPOCHS:-50}"
-DIM="${DIM:-8}"                   # width of I_1 / I_2: 8, 16 or 32 (generate with make_dataset.py --dim)
+DIM="${DIM:-8}"                   # width of I_1 / I_2 (bits of the image codes)
 GPU="${GPU:-0}"
 CAP_MEM="${CAP_MEM:-10}"          # % of physical RAM
 CAP_CORES="${CAP_CORES:-0-29}"
@@ -64,6 +64,7 @@ if [[ -z "${NLL_TARGET:-}" ]]; then
 fi
 
 mkdir -p logs
+LOG_TAG=""; if [[ "${RERUN}" != "1" ]]; then LOG_TAG="_rerun${RERUN}"; fi   # keep rerun-0 logs
 
 for GENE in ${GENES}; do
   gene_lc="$(echo "${GENE}" | tr '[:upper:]' '[:lower:]')"
@@ -139,8 +140,12 @@ for GENE in ${GENES}; do
   if [[ "${AR_HEAD}" == "1" ]]; then
     args+=( --ar-head )
   fi
+  if [[ "${MECHANISM}" != "attention" ]]; then
+    args+=( --mechanism "${MECHANISM}" )
+    if [[ -n "${MIXER_HIDDEN_DIM}" ]]; then args+=( --mixer-hidden-dim "${MIXER_HIDDEN_DIM}" ); fi
+  fi
 
-  LOG_FILE="logs/${EXP_NAME}_do${gene_lc}.log"
+  LOG_FILE="logs/${EXP_NAME}_do${gene_lc}${LOG_TAG}.log"
   /local/eb/bin/cap -m "${CAP_MEM}" -C "${CAP_CORES}" -c 100 -- \
     "${PYBIN}" -m src.pag_main "${EXP_NAME}" "${args[@]}" 2>&1 | tee "${LOG_FILE}"
 done

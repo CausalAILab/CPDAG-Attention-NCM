@@ -20,6 +20,10 @@ small changes such as a digit leaning back, whose effect on R is weak).
 No hidden attribute is used for training. The hidden attributes are only
 used afterwards, for a held-out linear probe reported as a diagnostic.
 
+Seeds: torch.manual_seed(0). cuDNN determinism is not enforced, so on a GPU
+re-encoding may not reproduce the codes bit for bit; the paper's codes are
+the ones in dat/genes_color_code16.
+
 Usage:
   python scripts/genes/encode_images.py <colour dataset dir> <out root> [--bits 16] [--gpu 0]
 """

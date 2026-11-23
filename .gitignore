@@ -153,10 +153,10 @@ dat/high-dim
 # Local-only experimental scripts (not for tracking).
 scripts/barley/run_post_freeze_max_big.sh
 
-# Generated synthetic genes datasets (scripts/genes/make_dataset.py).
+# Generated synthetic genes datasets (scripts/genes/legacy/make_dataset.py).
 dat/genes
 
-# Generated MNIST genes datasets and raw MNIST (scripts/genes/make_image_dataset.py).
+# Generated MNIST genes datasets (scripts/genes/legacy/make_image_dataset.py) and raw MNIST.
 dat/genes_mnist
 dat/mnist_raw
 

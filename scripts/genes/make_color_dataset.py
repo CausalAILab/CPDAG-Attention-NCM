@@ -1,158 +1,104 @@
 #!/usr/bin/env python
-"""Generate the colour MNIST 'genes' datasets: slant, colour and digit number.
+"""Generate the colour-MNIST genes dataset (data-generating process of Sec. 5.3).
 
-Same graph and gene mechanism as make_image_dataset.py, with different
-features. I_1 and I_2 are 28x28 RGB digits:
+Graph (the equivalence class given to the method is dat/cg/genes_equiv.cg):
 
-    I_1 -> {X, Y, Z} -> I_2 -> R,   X -- Y -- Z unoriented
+    I_1 -> {X, Y, Z} -> I_2 -> R,   I_1 -> I_2,   X -- Y -- Z unoriented
+    (X, Y, Z -> R are allowed in the class but absent in the true model)
 
-    I_1   an MNIST digit, standardised (upright, fixed stroke thickness),
-          possibly slanted, drawn in red or green.
-    c(I)  indicators MEASURED from an image:
-              slanted, red, low number (0-4)     (the bad states)
-              leans back                         (over-straightened)
-          The number is read by a small CNN trained on MNIST.
-    genes X = straighten, Y = recolour, Z = renumber. Each tracks its own
-          bad state in I_1 and is suppressed by earlier active genes
-          (true ordering Z -> X -> Y, Z -> Y), exactly as in
-          make_image_dataset.py.
-    I_2   I_1 after the active genes act:
-              X applies a fixed counter-lean   (slanted -> upright,
-                                                upright -> leans back)
+    I_1   an MNIST digit, standardised to an upright posture and a stroke
+          thickness of 3.2 px, then independently slanted (p_X), drawn red
+          instead of green (p_Y), and drawn from a low class 0-4 (p_Z).
+    b(I)  defects MEASURED from an image's pixels: slanted (second moments),
+          red (channel intensities), low number (a CNN digit classifier),
+          plus "leans back" (over-straightened).
+    genes X = straighten, Y = recolour, Z = renumber. Each tends to fire when
+          its own defect is measured in I_1 and is inhibited by the genes
+          that fired before it (true order Z -> X -> Y); see mechanism.py.
+    I_2   I_1 after the active genes act on its pixels:
+              X applies a fixed counter-lean   (slanted -> upright, upright -> leans back)
               Y swaps the colour               (red -> green, green -> red)
-              Z turns a low digit d into d + 5 (a freshly drawn handwritten
-                                                digit, same slant and colour);
-                                                high digits are left alone
-          So X mildly harms a digit that did not need it, Y fully harms one
-          (a green digit turned red is simply red), and Z never harms.
-    R     Bern(noise + (1 - 2 * noise) * good(c(I_2))): (1 - sev) per bad
-          state, (1 - harm) for leaning back.
+              Z replaces a low digit d by a freshly drawn MNIST digit of class
+                d + 5 with the same slant and colour; high digits are unchanged
+          So X mildly harms a digit that did not need it, Y fully harms one,
+          and Z never harms.
+    R     Bern(P(R=1 | b(I_2))), see mechanism.p_good.
 
-The fresh digit drawn by Z is I_2's own randomness: it is independent of
-everything else, so there is no hidden common cause.
+The fresh digit drawn by Z is I_2's own randomness, independent of
+everything else, so the true model is Markovian.
 
-Ground truth is computed exactly as in make_image_dataset.py: c(I_2) is
-measured under all eight gene settings for every row, and each
-intervention set gets one candidate value per gene ordering.
+Ground truth (mechanism.ground_truth): for every row, I_2 is rendered and
+measured under all eight gene settings; each intervention set gets one value
+per gene ordering by the truncated factorisation over (b(I_1), X, Y, Z).
 
-Requires numpy, scipy, scikit-image, Morpho-MNIST and torch (CPU is fine).
+Regimes
+-------
+    story          Regime C of the paper (the only one reported). Selected by
+                   select_regime.py as a case where the cautious and the
+                   optimistic policy disagree; see README.md.
+    identifiable   one gene set is best under every ordering (earlier draft)
+    ambiguous      no gene set is reliably better than doing nothing (earlier draft)
+
+Seeds: --seed (default 0) seeds all sampling (digits, defects, gene and R
+noise); trial t uses seed + t. The paper uses --seed 0, one trial.
+
+Output: <out-root>/<regime>/graph=genes_color-n_samples=<N>-trial_index=<t>/
+    genes_color_data.npz                 images, genes, R, and hidden_* columns
+                                         (true defects, per-setting renders, ...)
+                                         that only the ground truth / figures use
+    genes_color_ground_truth_bounds.json gold-standard bounds per gene set
+    genes_color_data_metadata.json       parameters, seed, summary statistics
+    preview.png, gene_settings.png       visual checks
+
+Usage (data-generation environment, see README.md):
+    python scripts/genes/make_color_dataset.py --regime story
 """
 import argparse
-import gzip
 import itertools
 import json
 import os
-import urllib.request
-import warnings
 from multiprocessing import Pool
 
 import numpy as np
 
-import make_dataset as genes
-import make_image_dataset as img
-
-warnings.filterwarnings('ignore')
-from morphomnist import morpho  # noqa: E402
+import mechanism
+import mnist_ops
+from mnist_ops import Lean, apply_ops
 
 STANDARD_THICKNESS = 3.2   # px, every base digit
-SLANT = img.SLANT          # rad; X applies the opposite lean
-TAU_SLANT = img.TAU_SLANT
+SLANT = mnist_ops.SLANT    # rad; X applies the opposite lean
+TAU_SLANT = mnist_ops.TAU_SLANT
 COLOR_ORDER = ('red', 'green')
 COLOR_RGB = {'red': (255, 60, 60), 'green': (60, 220, 60)}
-# Same layout as make_image_dataset's code so its ground truth / p_good apply;
-# the fifth slot (a second over-correction) is unused here and always 0.
+# Measured code of an image; the fifth slot is unused here and always 0.
 CODE_NAMES = ('slanted', 'red', 'low_number', 'leans_back', 'unused')
 
 _COMMON = dict(base=-2.0, track=4.5, noise=0.03, reg_zx=-1.5, reg_zy=-1.5, reg_xy=-1.5)
 REGIMES = {
+    # Regime C (paper). Slant common and costly, low numbers mild: the cautious
+    # choice (best lower bound: straighten) truly helps, the optimistic one
+    # (best upper bound: straighten + renumber) does slightly worse than doing
+    # nothing, and naive (all three) loses badly while believing it gains.
+    'story': dict(prev=(0.8, 0.5, 0.4), sev=(0.9, 0.9, 0.5), harm=0.1, **_COMMON),
     # Low numbers are common and very costly: forcing renumber is best under
     # every ordering (naive still picks all three).
     'identifiable': dict(prev=(0.5, 0.5, 0.8), sev=(0.5, 0.5, 0.9), harm=0.3, **_COMMON),
     # Comparable features: anything with recolour is certainly worse than doing
     # nothing; straighten, renumber and both straddle it.
     'ambiguous': dict(prev=(0.6, 0.6, 0.6), sev=(0.7, 0.7, 0.7), harm=0.2, **_COMMON),
-    # Slant common and costly, low numbers mild: the cautious choice (best
-    # lower bound: straighten) truly helps, the optimistic one (best upper
-    # bound: straighten + renumber) does slightly worse than doing nothing,
-    # and naive (all three) loses badly while believing it gains.
-    'story': dict(prev=(0.8, 0.5, 0.4), sev=(0.9, 0.9, 0.5), harm=0.1, **_COMMON),
 }
-GENE_COMBOS = img.GENE_COMBOS
+GENE_COMBOS = mechanism.GENE_COMBOS
 FLIP = {'red': 'green', 'green': 'red'}
 
-_MNIST = 'https://ossci-datasets.s3.amazonaws.com/mnist/{}'
 
-
-def load_mnist(directory, split='train'):
-    os.makedirs(directory, exist_ok=True)
-    prefix = 'train' if split == 'train' else 't10k'
-    out = []
-    for kind, offset in (('images-idx3-ubyte.gz', 16), ('labels-idx1-ubyte.gz', 8)):
-        path = os.path.join(directory, '{}-{}'.format(prefix, kind))
-        if not os.path.isfile(path):
-            urllib.request.urlretrieve(_MNIST.format(os.path.basename(path)), path)
-        with gzip.open(path, 'rb') as fh:
-            out.append(np.frombuffer(fh.read(), np.uint8, offset=offset))
-    return out[0].reshape(-1, 28, 28), out[1]
-
-
-# --------------------------------------------------------------------------
-# Digit classifier (measures the number from the pixels)
-# --------------------------------------------------------------------------
-
-def _digit_net():
-    import torch.nn as nn
-    return nn.Sequential(
-        nn.Conv2d(1, 32, 3), nn.ReLU(), nn.Conv2d(32, 64, 3), nn.ReLU(), nn.MaxPool2d(2),
-        nn.Dropout(0.25), nn.Flatten(), nn.Linear(64 * 12 * 12, 128), nn.ReLU(),
-        nn.Dropout(0.5), nn.Linear(128, 10))
-
-
-def _augment(x, torch):
-    """Random slant (either way) and stroke width, so the classifier sees what we render."""
-    import torch.nn.functional as F
-    n = x.shape[0]
-    shear = (torch.rand(n) * 1.4 - 0.7)
-    theta = torch.zeros(n, 2, 3)
-    theta[:, 0, 0] = 1.0
-    theta[:, 1, 1] = 1.0
-    theta[:, 0, 1] = torch.tan(shear)
-    x = F.grid_sample(x, F.affine_grid(theta, x.shape, align_corners=False), align_corners=False)
-    thicker = torch.rand(n) < 0.5
-    x[thicker] = F.max_pool2d(x[thicker], 3, 1, 1)
-    return x
-
-
-def load_classifier(path, mnist_dir):
-    import torch
-    net = _digit_net()
-    if os.path.isfile(path):
-        net.load_state_dict(torch.load(path, map_location='cpu'))
-        return net.eval()
-    print("  training digit classifier -> {}".format(path), flush=True)
-    xs, ys = load_mnist(mnist_dir, 'train')
-    x = torch.from_numpy(xs).float().unsqueeze(1) / 255.0
-    y = torch.from_numpy(ys.astype(np.int64))
-    opt = torch.optim.Adam(net.parameters(), lr=1e-3)
-    torch.manual_seed(0)
-    for epoch in range(4):
-        net.train()
-        for idx in torch.randperm(len(x)).split(256):
-            loss = torch.nn.functional.cross_entropy(net(_augment(x[idx], torch)), y[idx])
-            opt.zero_grad(); loss.backward(); opt.step()
-    net.eval()
-    xt, yt = load_mnist(mnist_dir, 'test')
-    pred = classify(net, xt)
-    print("  classifier test accuracy {:.4f}".format((pred == yt).mean()), flush=True)
-    torch.save(net.state_dict(), path)
-    return net
-
-
-def classify(net, gray):
-    import torch
-    with torch.no_grad():
-        x = torch.from_numpy(np.ascontiguousarray(gray)).float().unsqueeze(1) / 255.0
-        return np.concatenate([net(b).argmax(1).numpy() for b in x.split(4096)])
+def _plt():
+    try:
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        return plt
+    except ImportError:
+        return None
 
 
 # --------------------------------------------------------------------------
@@ -175,27 +121,21 @@ def measure_color(image):
     return COLOR_ORDER[int(np.argmax(weights @ sums))]
 
 
-def measure_slant(stroke):
-    m = img.sharp_morph(stroke)
-    return float(np.arctan(-morpho.ImageMoments(m.binary_image).horizontal_shear))
-
-
 def code(slant, color, number):
     return (int(slant > TAU_SLANT), int(color == 'red'), int(number <= 4),
             int(slant < -TAU_SLANT), 0)
 
 
 def standardise(digit):
-    return img._apply(digit, [img.perturb.SetSlant(0.0), img.SetThickness(STANDARD_THICKNESS),
-                              img.SetThickness(STANDARD_THICKNESS)])
+    return mnist_ops.standardise(digit, STANDARD_THICKNESS)
 
 
 def _render_i1(args):
     digit, slanted = args
     stroke = standardise(digit)
     if slanted:
-        stroke = img._apply(stroke, [img.Lean(SLANT)])
-    return stroke, measure_slant(stroke)
+        stroke = apply_ops(stroke, [Lean(SLANT)])
+    return stroke, mnist_ops.measure_slant(stroke)
 
 
 def _render_strokes(args):
@@ -205,13 +145,13 @@ def _render_strokes(args):
     if renumber_possible:
         fresh = standardise(fresh_digit)
         if slanted1:   # same slant as I_1
-            fresh = img._apply(fresh, [img.Lean(SLANT)])
+            fresh = apply_ops(fresh, [Lean(SLANT)])
     out = {}
     for x, z in itertools.product((0, 1), (0, 1) if renumber_possible else (0,)):
         s = fresh if z else stroke1
         if x:
-            s = img._apply(s, [img.Lean(-SLANT)])
-        out[(x, z)] = (s, measure_slant(s))
+            s = apply_ops(s, [Lean(-SLANT)])
+        out[(x, z)] = (s, mnist_ops.measure_slant(s))
     return out
 
 
@@ -231,7 +171,7 @@ def generate(p, digits, labels, net, n, seed, pool, keep_variants=2000):
     slant1 = np.array([r[1] for r in res])
     color1 = ['red' if red[i] else 'green' for i in range(n)]
     i1 = np.stack([colorize(stroke1[i], color1[i]) for i in range(n)])
-    number1 = classify(net, gray(i1))
+    number1 = mnist_ops.classify(net, gray(i1))
     c1 = np.array([code(slant1[i], measure_color(i1[i]), number1[i]) for i in range(n)], np.uint8)
 
     # I_2 strokes under every setting of (straighten, renumber)
@@ -242,7 +182,7 @@ def generate(p, digits, labels, net, n, seed, pool, keep_variants=2000):
             for i in range(n)]
     variants = pool.map(_render_strokes, jobs, chunksize=64)
     keys = [(i, k) for i in range(n) for k in variants[i]]
-    numbers = classify(net, np.stack([variants[i][k][0] for i, k in keys]))
+    numbers = mnist_ops.classify(net, np.stack([variants[i][k][0] for i, k in keys]))
     number_of = {key: numbers[j] for j, key in enumerate(keys)}
 
     def i2_for(i, combo):
@@ -260,13 +200,11 @@ def generate(p, digits, labels, net, n, seed, pool, keep_variants=2000):
     g = np.zeros((n, 3), np.uint8)
     i2 = np.zeros_like(i1)
     for i in range(n):
-        z = int(u_genes[i, 2] < genes._gene_probs(p, c1[i], 0, 0)[2])
-        x = int(u_genes[i, 0] < genes._gene_probs(p, c1[i], 0, z)[0])
-        y = int(u_genes[i, 1] < genes._gene_probs(p, c1[i], x, z)[1])
+        x, y, z = mechanism.sample_genes(p, c1[i], u_genes[i])
         g[i] = (x, y, z)
         k, color = i2_for(i, (x, y, z))
         i2[i] = colorize(variants[i][k][0], color)
-    p_good_all = np.array([[img.p_good(p, c2_all[i, gi]) for gi in range(len(GENE_COMBOS))] for i in range(n)])
+    p_good_all = np.array([[mechanism.p_good(p, c2_all[i, gi]) for gi in range(len(GENE_COMBOS))] for i in range(n)])
     realised = g[:, 0] * 4 + g[:, 1] * 2 + g[:, 2]
     r = (u_r < p_good_all[np.arange(n), realised]).astype(np.uint8)
 
@@ -294,7 +232,7 @@ def generate(p, digits, labels, net, n, seed, pool, keep_variants=2000):
 # --------------------------------------------------------------------------
 
 def _preview(dat, path, rows=6, cols=8):
-    plt = img._plt()
+    plt = _plt()
     if plt is None:
         return
     fig, axes = plt.subplots(rows, 2 * cols, figsize=(2 * cols * 0.95, rows * 1.25))
@@ -310,7 +248,7 @@ def _preview(dat, path, rows=6, cols=8):
 
 
 def _gene_settings_sheet(dat, sheet, p, path, per_state=2):
-    plt = img._plt()
+    plt = _plt()
     if plt is None:
         return
     c1 = dat['hidden_code_I_1']
@@ -333,7 +271,7 @@ def _gene_settings_sheet(dat, sheet, p, path, per_state=2):
             ax.imshow(sheet[i][combo])
             c2 = dat['hidden_code_I_2_by_gene_setting'][i, GENE_COMBOS.index(combo)]
             flags = [short[nm] for nm, b in zip(CODE_NAMES, c2) if b]
-            ax.set_xlabel("{}\ngood {:.0%}".format(" + ".join(flags) or "clean", img.p_good(p, c2)), fontsize=5.5, labelpad=1)
+            ax.set_xlabel("{}\ngood {:.0%}".format(" + ".join(flags) or "clean", mechanism.p_good(p, c2)), fontsize=5.5, labelpad=1)
     for ax in axes.ravel():
         ax.set_xticks([]); ax.set_yticks([])
     axes[0, 0].set_title('I_1', fontsize=8)
@@ -346,17 +284,17 @@ def _gene_settings_sheet(dat, sheet, p, path, per_state=2):
 def main():
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    parser.add_argument('--regime', default='all', choices=['all'] + sorted(REGIMES))
+    parser.add_argument('--regime', default='story', choices=['all'] + sorted(REGIMES))
     parser.add_argument('--n-samples', type=int, default=100000)
     parser.add_argument('--trials', type=int, default=1)
-    parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--seed', type=int, default=0, help="sampling seed; trial t uses seed + t")
     parser.add_argument('--workers', type=int, default=24)
     parser.add_argument('--mnist-dir', default=os.path.join(repo_root, 'dat', 'mnist_raw'))
     parser.add_argument('--out-root', default=os.path.join(repo_root, 'dat', 'genes_color'))
     args = parser.parse_args()
 
-    digits, labels = load_mnist(args.mnist_dir, 'train')
-    net = load_classifier(os.path.join(args.mnist_dir, 'digit_classifier.pt'), args.mnist_dir)
+    digits, labels = mnist_ops.load_mnist(args.mnist_dir, 'train')
+    net = mnist_ops.load_classifier(os.path.join(args.mnist_dir, 'digit_classifier.pt'), args.mnist_dir)
     pool = Pool(args.workers)
     for regime in (sorted(REGIMES) if args.regime == 'all' else [args.regime]):
         p = REGIMES[regime]
@@ -365,7 +303,7 @@ def main():
             print("== regime '{}' trial {}".format(regime, trial), flush=True)
             dat, sheet = generate(p, digits, labels, net, args.n_samples, seed, pool)
             c1, c2 = dat['hidden_code_I_1'], dat['hidden_code_I_2']
-            gt = img.ground_truth(p, c1, dat['hidden_p_good_by_gene_setting'].astype(float))
+            gt = mechanism.ground_truth(p, c1, dat['hidden_p_good_by_gene_setting'].astype(float))
             for ev in gt['bounds_by_treatment_event'].values():
                 print("  force {:<6} [{:.3f}, {:.3f}]  width {:.3f}  truth {:.3f}  naive {:.3f}".format(
                     ev['intervention'], ev['lower'], ev['upper'], ev['gap'], ev['truth'], ev['naive']))
@@ -373,7 +311,7 @@ def main():
             gene_cols = {'X': dat['X'], 'Y': dat['Y'], 'Z': dat['Z']}
             stats = {'P(R=1)': float(dat['R'].mean()),
                      'number_read_correctly_I_1': float(((c1[:, 2] == 1) == (dat['hidden_true_number'] <= 4)).mean())}
-            for k, (gene, name) in enumerate(zip(genes.GENES, ('slanted', 'red', 'low number'))):
+            for k, (gene, name) in enumerate(zip(mechanism.GENES, ('slanted', 'red', 'low number'))):
                 present, on = c1[:, k] == 1, gene_cols[gene] == 1
                 stats[name] = {
                     'measured_in_I_1': float(present.mean()),

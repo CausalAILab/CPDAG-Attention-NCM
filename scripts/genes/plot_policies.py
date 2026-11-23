@@ -30,10 +30,9 @@ import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(__file__))
-import make_dataset as genes  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mechanism import GENE_COMBOS, gene_probs  # noqa: E402
 
-GENE_COMBOS = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
 GENE_WORDS = {'X': 'straighten', 'Y': 'recolour', 'Z': 'renumber'}
 STATE_WORDS = ('slanted', 'red', 'low')
 
@@ -79,9 +78,9 @@ def policies(gt, estimates=None):
 
 def realised_combo(forced, c1, u, p):
     """Gene setting when `forced` genes are on and the rest act naturally (true order Z -> X -> Y)."""
-    z = 1 if 'Z' in forced else int(u[2] < genes._gene_probs(p, c1, 0, 0)[2])
-    x = 1 if 'X' in forced else int(u[0] < genes._gene_probs(p, c1, 0, z)[0])
-    y = 1 if 'Y' in forced else int(u[1] < genes._gene_probs(p, c1, x, z)[1])
+    z = 1 if 'Z' in forced else int(u[2] < gene_probs(p, c1, 0, 0)[2])
+    x = 1 if 'X' in forced else int(u[0] < gene_probs(p, c1, 0, z)[0])
+    y = 1 if 'Y' in forced else int(u[1] < gene_probs(p, c1, x, z)[1])
     return (x, y, z)
 
 

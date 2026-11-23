@@ -10,7 +10,7 @@ combined file from <exp>/.../maximize/ and the single-direction result in
 <min_exp>/.../finalvalidation_result.json, and copies the latter to
 <exp>/.../minimize/.
 
-Usage: python scripts/genes/merge_directions.py out/<exp> out/<min_exp>
+Usage: python scripts/genes/legacy/merge_directions.py out/<exp> out/<min_exp>
 """
 import glob
 import json

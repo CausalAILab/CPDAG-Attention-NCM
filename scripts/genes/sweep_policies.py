@@ -27,7 +27,6 @@ Usage: python scripts/genes/sweep_policies.py [--draws N] [--out-dir DIR]
 """
 import argparse
 import csv
-import itertools
 import json
 import os
 import sys
@@ -35,59 +34,14 @@ from multiprocessing import Pool
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(__file__))
-import make_dataset as genes  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mechanism import INTERVENTIONS as SETS, ORDERS, TRUE_ORDER, exact_table, option_values  # noqa: E402
 
-G = genes.GENES
-SETS = [()] + [c for r in (1, 2, 3) for c in itertools.combinations(G, r)]
-ORDERS = [''.join(o) for o in itertools.permutations(G)]
-TRUE = ''.join(genes.TRUE_ORDER)
+TRUE = ''.join(TRUE_ORDER)
 RULES = ('oracle', 'lower', 'upper', 'random_dag', 'naive', 'nothing')
 RULE_WORDS = {'oracle': 'Oracle (knows the ordering)', 'lower': 'Our method, best lower bound',
               'upper': 'Our method, best upper bound', 'random_dag': 'One compatible structure, at random',
               'naive': 'Naive', 'nothing': 'Force nothing'}
-
-
-def joint(p, harm):
-    """Table over (bad states (3), X, Y, Z, R); harm[k] = cost of gene k acting on a digit without its state."""
-    table = np.zeros([2] * 7)
-    for d in itertools.product([0, 1], repeat=3):
-        pd = np.prod([p['prev'][k] if d[k] else 1 - p['prev'][k] for k in range(3)])
-        for x, y, z in itertools.product([0, 1], repeat=3):
-            px, py, pz = genes._gene_probs(p, d, x, z)
-            pg = (px if x else 1 - px) * (py if y else 1 - py) * (pz if z else 1 - pz)
-            g = (x, y, z)
-            good = 1.0
-            for k in range(3):
-                if d[k] and not g[k]:
-                    good *= 1 - p['sev'][k]
-                elif not d[k] and g[k]:
-                    good *= 1 - harm[k]
-            pr = p['noise'] + (1 - 2 * p['noise']) * good
-            table[d + g + (1,)] = pd * pg * pr
-            table[d + g + (0,)] = pd * pg * (1 - pr)
-    return table
-
-
-def do_value(table, order, forced):
-    """P(R=1 | do(forced = 1)) if the gene ordering were `order` (truncated factorisation)."""
-    n = table.sum(-1)
-    pr = table[..., 1] / n
-    pc = n.sum(axis=(3, 4, 5))
-    total = 0.0
-    for c in itertools.product([0, 1], repeat=3):
-        for a in itertools.product([0, 1], repeat=3):
-            if any(a[G.index(g)] != 1 for g in forced):
-                continue
-            w = 1.0
-            for g in G:
-                if g in forced:
-                    continue
-                keep = sorted([G.index(q) for q in order[:order.index(g)]] + [G.index(g)])
-                sub = n[c].sum(axis=tuple(i for i in range(3) if i not in keep))
-                w *= sub[tuple(a[i] for i in keep)] / sub[tuple(slice(None) if i == G.index(g) else a[i] for i in keep)].sum()
-            total += pc[c] * w * pr[c + a]
-    return total
 
 
 def draw(rng, family):
@@ -103,16 +57,14 @@ def draw(rng, family):
 
 def evaluate(args):
     p, harm, random_order = args
-    table = joint(p, harm)
-    none = float(table[..., 1].sum())
-    vals = {s: ({o: none for o in ORDERS} if not s else {o: do_value(table, o, s) for o in ORDERS}) for s in SETS}
-    truth = {s: vals[s][TRUE] for s in SETS}
-    lower = {s: min(vals[s].values()) for s in SETS}
-    upper = {s: max(vals[s].values()) for s in SETS}
-    naive = {}
-    for s in SETS:
-        sub = table[(slice(None),) * 3 + tuple(1 if g in s else slice(None) for g in G)]
-        naive[s] = float(sub[..., 1].sum() / sub.sum())
+    table = exact_table(p, harm)
+    opts = option_values(table)
+    none = opts[()]['truth']
+    vals = {s: opts[s]['by_ordering'] for s in SETS}
+    truth = {s: opts[s]['truth'] for s in SETS}
+    lower = {s: opts[s]['lower'] for s in SETS}
+    upper = {s: opts[s]['upper'] for s in SETS}
+    naive = {s: opts[s]['naive'] for s in SETS}
     picks = {'oracle': max(SETS, key=truth.get), 'lower': max(SETS, key=lower.get),
              'upper': max(SETS, key=upper.get), 'naive': max(SETS, key=naive.get), 'nothing': (),
              'random_dag': max(SETS, key=lambda s: vals[s][ORDERS[random_order]])}

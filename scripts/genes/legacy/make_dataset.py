@@ -284,7 +284,7 @@ def _empirical_candidate_error(dat, gt):
 
 
 def main():
-    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--regime', default='all', choices=['all'] + sorted(REGIMES))
     parser.add_argument('--n-samples', type=int, default=100000)
