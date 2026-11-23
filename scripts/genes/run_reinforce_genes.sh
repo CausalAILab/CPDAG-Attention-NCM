@@ -6,10 +6,10 @@
 #   I_1 -> {X, Y, Z} -> I_2 -> R,  I_1 -> I_2,  X -- Y -- Z unoriented
 #   (dat/cg/genes_equiv.cg; X, Y, Z -> R are allowed and must be learned away)
 #
-# Usually called by run_color_experiment.sh, which sets DATA_ROOT to the
-# encoded images (encode_images.py), DIM to the code width, AR_HEAD=1 and
-# NLL_TARGET=none. On its own, the defaults train on the legacy binary data
-# of legacy/make_dataset.py (dat/genes/<REGIME>).
+# Called by run_color_experiment.sh. The defaults are the paper's settings:
+# 16-bit codes from encode_images.py in dat/genes_color_code16/<REGIME>,
+# autoregressive output head, NLL threshold = running minimum, freezing
+# after 60 epochs, 30 epochs with the mask fixed.
 #
 # Structure: --parent-adj on graph genes_do<set> samples the parent sets of
 # the intervened genes within the triangle (4 outcomes for one gene, 6 for
@@ -25,43 +25,35 @@
 #   maximize/, minimize/          per-direction checkpoints and histories
 #
 # Usage:
-#   GENES="X XZ" DATA_ROOT=... DIM=16 AR_HEAD=1 NLL_TARGET=none GPU=6 bash scripts/genes/run_reinforce_genes.sh
+#   GENES="X XZ" REGIME=story GPU=6 bash scripts/genes/run_reinforce_genes.sh
 # Evaluate with: python scripts/genes/evaluate.py <dataset_dir> out/<EXP_NAME>
 
 set -euxo pipefail
 
-REGIME="${REGIME:-identifiable}"  # legacy binary data only (ignored when DATA_ROOT is set)
+REGIME="${REGIME:-story}"         # names the default EXP_NAME / DATA_ROOT
 GENES="${GENES:-X Y Z}"           # gene sets to force on, one run each: X Y Z XY XZ YZ XYZ
-EXP_NAME="${EXP_NAME:-reinforce_genes_${REGIME}}"
-TRIAL="${TRIAL:-3}"               # trial count or list, e.g. '[0]'
+EXP_NAME="${EXP_NAME:-color_${REGIME}_code${DIM:-16}}"
+TRIAL="${TRIAL:-[0]}"             # dataset trial(s): a count or a list, e.g. '[0]'
 RERUN="${RERUN:-1}"               # training seeds per trial (see "Seeds" above)
 QUERY_DIRECTION="${QUERY_DIRECTION:-both}"  # 'maximize', 'minimize', or 'both'
-AR_HEAD="${AR_HEAD:-0}"           # set to 1 to enable MADE-style AR head on I_1 / I_2
+AR_HEAD="${AR_HEAD:-1}"           # 1 = autoregressive (MADE-style) output head on I_1 / I_2
 MECHANISM="${MECHANISM:-attention}"  # parent aggregation: 'attention' or 'mlp' (NCM-style ablation)
 MIXER_HIDDEN_DIM="${MIXER_HIDDEN_DIM:-}"  # --mixer-hidden-dim for MECHANISM=mlp (default embed-dim)
-MAX_EPOCHS="${MAX_EPOCHS:-600}"
-FREEZE_MIN_EPOCHS="${FREEZE_MIN_EPOCHS:-150}"
-POST_FREEZE_EPOCHS="${POST_FREEZE_EPOCHS:-50}"
-DIM="${DIM:-8}"                   # width of I_1 / I_2 (bits of the image codes)
+MAX_EPOCHS="${MAX_EPOCHS:-120}"
+FREEZE_MIN_EPOCHS="${FREEZE_MIN_EPOCHS:-60}"
+POST_FREEZE_EPOCHS="${POST_FREEZE_EPOCHS:-30}"
+DIM="${DIM:-16}"                  # width of I_1 / I_2 (bits of the image codes)
 GPU="${GPU:-0}"
 CAP_MEM="${CAP_MEM:-10}"          # % of physical RAM
 CAP_CORES="${CAP_CORES:-0-29}"
 
-DATA_ROOT="${DATA_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)/dat/genes/${REGIME}}"
+DATA_ROOT="${DATA_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)/dat/genes_color_code${DIM}/${REGIME}}"
 PYBIN="${PYBIN:-python}"
 
-# NLL constraint target. Default 'auto' = empirical entropy of the training
-# rows + 0.05. That estimate runs low once the rows no longer cover the
-# state space (dim=32: about 0.1 nats low), which makes the constraint
-# unreachable, so for DIM > 8 use the generator's exact entropy + 0.05.
-if [[ -z "${NLL_TARGET:-}" ]]; then
-  if [[ "${DIM}" -gt 8 ]]; then
-    NLL_TARGET="$("${PYBIN}" -c "import json,sys; print(json.load(open(sys.argv[1]))['exact_entropy_nats'] + 0.05)" \
-      "${DATA_ROOT}/graph=genes-n_samples=100000-dim=${DIM}-trial_index=0/genes_ground_truth_bounds.json")"
-  else
-    NLL_TARGET="auto"
-  fi
-fi
+# NLL constraint target. The entropy of the image codes is unknown, so the
+# default 'none' uses the running minimum of the training NLL (plus the
+# pre- / post-freeze slack below).
+NLL_TARGET="${NLL_TARGET:-none}"
 
 mkdir -p logs
 LOG_TAG=""; if [[ "${RERUN}" != "1" ]]; then LOG_TAG="_rerun${RERUN}"; fi   # keep rerun-0 logs

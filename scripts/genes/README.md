@@ -40,10 +40,7 @@ are registered in `src/pag/graphs.py`.
 | 3. method training | `run_color_experiment.sh` | Encodes (if needed), then queues every gene set over the GPUs |
 | | `run_reinforce_genes.sh` | Trains the max and min E-NCM for a list of gene sets |
 | 4. evaluation | `evaluate.py` | Decision and regret table, learned vs true bounds, structure check, LaTeX tables |
-| | `plot_dgp_figure.py` | The data-generating-process figure |
-| | `plot_policies.py` | Ranges and example digits for each policy's choice (diagnostic) |
 | | `sweep_policies.py` | Robustness study over 3,000 random mechanisms per family (appendix table) |
-| | `legacy/` | Earlier versions, not used in the paper (see `legacy/README.md`) |
 
 ## Environments
 
@@ -53,7 +50,6 @@ are registered in `src/pag/graphs.py`.
 - **Everything else** uses `~/NCM-Disco/.ncm/bin/python`, which has torch with
   CUDA and pytorch-lightning. Training jobs run through `/local/eb/bin/cap`
   inside `run_reinforce_genes.sh`.
-- `plot_dgp_figure.py` uses the Lato font from `~/.local/share/fonts/lato`.
 
 All commands below are run from the repository root.
 
@@ -132,11 +128,9 @@ REGIME=story GPUS="6 6 7 7" PYBIN=~/NCM-Disco/.ncm/bin/python \
 
 **Provenance of the paper's runs.** Four minimise halves (`X`, `Y`, `Z`,
 `X+Y`) were moved to other GPUs mid-run. They were retrained from scratch, with
-the same seed and settings, into `out/color_story_code16_min`, then merged:
-
-```bash
-~/NCM-Disco/.ncm/bin/python scripts/genes/legacy/merge_directions.py out/color_story_code16 out/color_story_code16_min
-```
+the same seed and settings (`QUERY_DIRECTION=minimize`), and their results were
+merged into the combined result files of `out/color_story_code16`. A fresh run
+of `run_color_experiment.sh` trains both directions and needs no merging.
 
 ### 4. Evaluation
 
@@ -145,7 +139,6 @@ D=dat/genes_color/story/graph=genes_color-n_samples=100000-trial_index=0
 P=~/NCM-Disco/.ncm/bin/python
 
 $P scripts/genes/evaluate.py $D out/color_story_code16 --latex out/genes_color_results
-$P scripts/genes/plot_dgp_figure.py $D out/genes_color_results/dgp_story.pdf --no-letters
 $P scripts/genes/sweep_policies.py                       # -> out/genes_sweep/summary.json
 ```
 
@@ -165,7 +158,6 @@ With `--latex` it also writes `table_decisions.tex` (main paper) and
 | MAE 0.034, upward bias +0.037 on sets with `X` or `Y`, 10 of 12 structures | `evaluate.py` printout |
 | Probe accuracies of the codes | `genes_data_metadata.json` in the codes folder, or the encode log |
 | Firing rates (92% / 73% / 38% / 12%), `P(R = 1) = 0.700` | `genes_color_data_metadata.json` (`stats`) and `mechanism.py` |
-| DGP figure | `plot_dgp_figure.py` |
 | Robustness table (appendix) | `sweep_policies.py` → `out/genes_sweep/summary.json` |
 | Choice of Regime C | `select_regime.py` |
 

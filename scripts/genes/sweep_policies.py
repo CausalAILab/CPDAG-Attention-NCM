@@ -23,7 +23,10 @@ Families:
              recolour as bad as the state itself, renumber harmless
     general  every gene harms by a random amount up to its state's severity
 
-Usage: python scripts/genes/sweep_policies.py [--draws N] [--out-dir DIR]
+Outputs (default out/genes_sweep/): summary.json (the appendix table),
+draws_<family>.csv (every draw and each rule's pick).
+
+Usage: python scripts/genes/sweep_policies.py [--draws N] [--seed 0] [--out-dir DIR]
 """
 import argparse
 import csv
@@ -96,51 +99,6 @@ def summarise(rows):
     return out
 
 
-def plot(results, path):
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
-    SURFACE, INK, INK_2, GRID = '#fcfcfb', '#0b0b0b', '#52514e', '#e6e5e0'
-    C_BETTER, C_SAME, C_WORSE = '#2a78d6', '#b9b8b3', '#e34948'   # diverging: blue / gray / red
-    rules = list(RULES)
-    fams = list(results)
-    plt.rcParams.update({'font.family': 'DejaVu Sans', 'text.color': INK, 'xtick.color': INK_2, 'ytick.color': INK})
-    fig, axes = plt.subplots(1, len(fams), figsize=(5.6 * len(fams), 4.0), facecolor=SURFACE, squeeze=False)
-    for ax, fam in zip(axes[0], fams):
-        s = results[fam]['summary']
-        ys = np.arange(len(rules))[::-1]
-        for y, r in zip(ys, rules):
-            b, w = s[r]['better_than_nothing'], s[r]['worse_than_nothing']
-            same = 1 - b - w
-            left = 0.0
-            for share, col in ((b, C_BETTER), (same, C_SAME), (w, C_WORSE)):
-                if share > 0:
-                    ax.barh(y, share - 0.004, left=left + 0.002, height=0.5, color=col)
-                    if share > 0.07:
-                        ax.text(left + share / 2, y, '{:.0%}'.format(share), ha='center', va='center',
-                                fontsize=8, color='white' if col != C_SAME else INK)
-                left += share
-            ax.text(1.02, y, '{:+.1f} pts'.format(s[r]['mean_gain_points']), va='center', fontsize=8.5, color=INK)
-        ax.set_yticks(ys)
-        ax.set_yticklabels([RULE_WORDS[r] for r in rules], fontsize=8.5)
-        ax.set_xlim(0, 1)
-        ax.xaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0, decimals=0))
-        ax.set_xlabel('Share of mechanisms', fontsize=8.5, color=INK_2)
-        ax.set_title('{} family ({} mechanisms)'.format(fam.capitalize(), results[fam]['draws']), fontsize=10, loc='left')
-        ax.set_facecolor(SURFACE)
-        for side in ('top', 'right', 'left'):
-            ax.spines[side].set_visible(False)
-        ax.spines['bottom'].set_color(GRID)
-        ax.tick_params(axis='y', length=0)
-    handles = [matplotlib.patches.Patch(color=c, label=l) for c, l in
-               ((C_BETTER, 'choice beats doing nothing'), (C_SAME, 'chooses to do nothing'), (C_WORSE, 'choice is worse than doing nothing'))]
-    fig.legend(handles=handles, loc='upper left', bbox_to_anchor=(0.01, 0.995), ncol=3, frameon=False, fontsize=8.5)
-    fig.text(0.012, 0.905, 'Right of each bar: average change in the share of good digits versus doing nothing, in percentage points.',
-             fontsize=8, color=INK_2)
-    fig.tight_layout(rect=(0, 0, 0.96, 0.86))
-    fig.savefig(path, dpi=130, facecolor=SURFACE)
-
-
 def main():
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
@@ -178,8 +136,6 @@ def main():
                 RULE_WORDS[r], q['better_than_nothing'], q['chooses_nothing'], q['worse_than_nothing'],
                 q['mean_gain_points'], q['worst_gain_points'], q['mean_regret_points']))
         print('   naive overstates its pick by {:.1f} points on average'.format(s['naive']['mean_overconfidence_points']))
-    plot(results, os.path.join(args.out_dir, 'policy_sweep.png'))
-    print('wrote', os.path.join(args.out_dir, 'policy_sweep.png'))
 
 
 if __name__ == '__main__':

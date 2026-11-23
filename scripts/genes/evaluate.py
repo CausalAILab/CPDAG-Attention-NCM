@@ -73,7 +73,7 @@ def load_runs(exp_dir):
     for path in sorted(glob.glob(os.path.join(exp_dir, 'genes_do*', 'trial=*', '*', 'finalvalidation_result.json'))):
         res = json.load(open(path))
         if res.get('min_val_sampled_query_prob') is None or res.get('max_val_sampled_query_prob') is None:
-            print("  skipping {} (missing a direction; see merge_directions.py)".format(path))
+            print("  skipping {} (missing a direction; rerun with QUERY_DIRECTION=both)".format(path))
             continue
         letters = path.split(os.sep + 'genes_do')[1].split(os.sep)[0].upper()
         rerun = int(os.path.basename(os.path.dirname(path)))
