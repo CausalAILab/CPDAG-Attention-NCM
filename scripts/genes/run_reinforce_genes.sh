@@ -37,8 +37,6 @@ TRIAL="${TRIAL:-[0]}"             # dataset trial(s): a count or a list, e.g. '[
 RERUN="${RERUN:-1}"               # training seeds per trial (see "Seeds" above)
 QUERY_DIRECTION="${QUERY_DIRECTION:-both}"  # 'maximize', 'minimize', or 'both'
 AR_HEAD="${AR_HEAD:-1}"           # 1 = autoregressive (MADE-style) output head on I_1 / I_2
-MECHANISM="${MECHANISM:-attention}"  # parent aggregation: 'attention' or 'mlp' (NCM-style ablation)
-MIXER_HIDDEN_DIM="${MIXER_HIDDEN_DIM:-}"  # --mixer-hidden-dim for MECHANISM=mlp (default embed-dim)
 MAX_EPOCHS="${MAX_EPOCHS:-120}"
 FREEZE_MIN_EPOCHS="${FREEZE_MIN_EPOCHS:-60}"
 POST_FREEZE_EPOCHS="${POST_FREEZE_EPOCHS:-30}"
@@ -131,10 +129,6 @@ for GENE in ${GENES}; do
 
   if [[ "${AR_HEAD}" == "1" ]]; then
     args+=( --ar-head )
-  fi
-  if [[ "${MECHANISM}" != "attention" ]]; then
-    args+=( --mechanism "${MECHANISM}" )
-    if [[ -n "${MIXER_HIDDEN_DIM}" ]]; then args+=( --mixer-hidden-dim "${MIXER_HIDDEN_DIM}" ); fi
   fi
 
   LOG_FILE="logs/${EXP_NAME}_do${gene_lc}${LOG_TAG}.log"

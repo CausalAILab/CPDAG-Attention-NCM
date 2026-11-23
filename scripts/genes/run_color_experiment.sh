@@ -32,9 +32,7 @@ POST_FREEZE_EPOCHS="${POST_FREEZE_EPOCHS:-30}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SRC="${ROOT}/dat/genes_color/${REGIME}/graph=genes_color-n_samples=100000-trial_index=0"
 CODES="${ROOT}/dat/genes_color_code${BITS}"
-MECHANISM="${MECHANISM:-attention}"   # 'mlp' = attention-ablation runs
-MECH_SUFFIX=""; if [[ "${MECHANISM}" != "attention" ]]; then MECH_SUFFIX="_${MECHANISM}"; fi
-EXP_NAME="${EXP_NAME:-color_${REGIME}_code${BITS}${MECH_SUFFIX}}"
+EXP_NAME="${EXP_NAME:-color_${REGIME}_code${BITS}}"
 cd "${ROOT}"
 mkdir -p logs
 
@@ -62,7 +60,7 @@ for slot in "${!gpu_list[@]}"; do
   g="${gpu_list[$slot]}"
   cores="$((CORE_BASE + slot * 16))-$((CORE_BASE + slot * 16 + 15))"
   echo "[train] slot ${slot}: GPU ${g} (cores ${cores}): ${queue[$slot]}"
-  GENES="${queue[$slot]}" MECHANISM="${MECHANISM}" DIM="${BITS}" AR_HEAD=1 NLL_TARGET=none TRIAL="[0]" \
+  GENES="${queue[$slot]}" DIM="${BITS}" AR_HEAD=1 NLL_TARGET=none TRIAL="[0]" \
     MAX_EPOCHS="${MAX_EPOCHS}" FREEZE_MIN_EPOCHS="${FREEZE_MIN_EPOCHS}" POST_FREEZE_EPOCHS="${POST_FREEZE_EPOCHS}" \
     DATA_ROOT="${CODES}/${REGIME}" GPU="${g}" CAP_CORES="${cores}" EXP_NAME="${EXP_NAME}" PYBIN="${PYBIN}" \
     bash scripts/genes/run_reinforce_genes.sh > "logs/${EXP_NAME}_slot${slot}${LOG_TAG}.log" 2>&1 &
